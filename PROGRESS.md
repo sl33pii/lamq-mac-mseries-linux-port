@@ -78,7 +78,7 @@ Gates, disk and RAM use for each milestone are in PLAN.md. Effort is in working 
 | P | Port plan (PLAN.md) | — | PASS | — | — | Planner done 2026-12-10 |
 | 0 | Workspace, baseline, references | 0.5 | PASS | `lamq-vulkan` @ 0bc838c (no llama.cpp change); files in `port/tools`, `port/tests` | PASS (2026-12-10, round 1): gate re-run passes, both gate deviations accepted | Reviewed together with M1. Gate log `logs/m0_gate.log` |
 | 1 | Packed mat-vec, CPU | 1.5 | PASS-with-notes | `lamq-vulkan` d2342bb | PASS-with-notes (2026-12-10, round 1): gate re-run reproduces every number; no blocking issue; notes in "Review M0+M1" | Gate log `logs/m1_gate.log` |
-| 2 | Packed mat-vec, Vulkan | 2 | REVIEW | `lamq-vulkan` ad7fe8d; port dir `main` (commit "M2: ...", see `git log`) | | Gate log `logs/m2_gate.log`; M1 re-run `logs/m2_gate_m1_rerun.log` |
+| 2 | Packed mat-vec, Vulkan | 2 | REVIEW | `lamq-vulkan` ad7fe8d; port dir `main` 612172b | | Gate log `logs/m2_gate.log`; M1 re-run `logs/m2_gate_m1_rerun.log` |
 | 3 | Rotations, adapters, graph hooks | 1.5 | TODO | | | |
 | 4 | Inkling synthetic pack end to end | 3 | TODO | | | |
 | 5 | Qwen4 synthetic whole pack | 4 | TODO | | | Likely to overrun; tests the stock qwen4exp ops on Vulkan |
