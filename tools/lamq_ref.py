@@ -6,11 +6,17 @@ The LAMQ repo is imported read-only from its checkout (nothing is installed or w
 Usage (with the LAMQ venv's python):
   lamq_ref.py inkling-fixture <out dir>   build the synthetic Inkling pack and validate it
   lamq_ref.py golden <out dir>            golden vectors for test-lamq-ops (gate M1)
+  lamq_ref.py golden-m3 <out dir>         golden vectors for test-lamq-rot (gate M3)
 
 Golden layout: <out dir>/manifest.txt, one case per line:
   name kind k g log2K m n slots
 and per case the files <name>.<what>.npy. Arrays are saved in C order, so a NumPy shape
 [a, b, c] is the ggml shape [c, b, a].
+
+M3 layout: manifest.txt has one case per line, the first word is its type (see cmd_golden_m3):
+  rot <name> <n> <block> <paley>
+  lin <name> <kind> <k> <g> <log2K> <m> <n>
+  exp <name> <m> <n> <n_expert> then per slab: <kind> <k> <g> <log2K>
 """
 import ast
 import json
@@ -142,6 +148,161 @@ def cmd_golden(out):
     print(f"golden: {len(lines)} cases in {out}")
 
 
+# rotation cases: (n, block, dtype of the signs). block == n is a whole-vector rotation, block 16 the
+# nvfp4r one. The six power-of-two widths and the four Paley widths are the gate's.
+ROT_POW2 = [(256, 256, np.float32), (512, 512, np.float16), (1024, 1024, np.int8), (2048, 2048, np.float32),
+            (4096, 4096, np.float16), (8192, 8192, np.int8), (2048, 16, np.float32), (1024, 16, np.int8)]
+ROT_PALEY = [(384, np.float32), (1152, np.float16), (2304, np.int8), (3072, np.float32)]
+ROT_SLOTS = 5
+ROT_IDS = [[3, 0, -1, 4, 1, 1], [2, 2, 4, -1, 0, 3]]  # [T = 2, 6 ids]
+
+
+def random_signs(rng, shape, dtype):
+    return (rng.integers(0, 2, size=shape) * 2 - 1).astype(dtype)
+
+
+def cmd_golden_m3(out):
+    """Golden vectors for gate M3: rotations, whole linears, a MoE side.
+
+    rot:  x [3, n], signs [block], y_in, y_out [3, n]; with ids: ids [2, 6], id_signs [slots, block],
+          id_x [2, 6, n], id_y_in, id_y_out [2, 6, n] (zeros where the id is -1)
+    lin:  codes, scales, table, s_in [n], s_out [m], row_scale [m], lora_a [r, n], lora_b [m, r], x [3, n],
+          y_q = x Q^T (no rotation), y_plain = x W_in^T with W_in = effective_weight(Q, s_in),
+          y = (x W^T) * row_scale + (x A^T) B^T with W = effective_weight(Q, s_in, s_out)
+    exp:  two slabs p0, p1 of three experts each: p<i>_codes [3, m, bytes], p<i>_scales [3, m], p<i>_table,
+          p<i>_map [n_expert] (slot of each expert in the slab, -1 if it is in the other one),
+          p<i>_s_in [3, n], p<i>_s_out [3, m]; s_in [n] shared; ids [2, 4]; x [2, 4, n];
+          y_shared: shared input signs, output signs per expert (Qwen4 gate+up side)
+          y_each:   input and output signs per expert (Qwen4 down side)
+    """
+    import torch
+    torch.set_num_threads(2)
+    from runtime_cuda.inkling import formats as F
+    from runtime_cuda.qwen4 import codec as C
+    from runtime_cuda.qwen4 import model as Q4
+
+    out.mkdir(parents=True, exist_ok=True)
+    save = lambda path, a: np.save(path, np.ascontiguousarray(a))
+    f64 = lambda t: (t.numpy() if isinstance(t, torch.Tensor) else t).astype(np.float64)
+    lines = []
+    rng = np.random.default_rng(20261211)
+    ids = np.array(ROT_IDS, dtype=np.int32)
+
+    def save_rot(name, n, block, signs, id_signs, rot_in, rot_out):
+        x = rng.standard_normal((3, n)).astype(np.float32)
+        id_x = rng.standard_normal((*ids.shape, n)).astype(np.float32)
+        id_y = [np.zeros(id_x.shape), np.zeros(id_x.shape)]
+        for t, i in np.ndindex(*ids.shape):
+            if ids[t, i] >= 0:
+                id_y[0][t, i] = f64(rot_in(id_x[t, i][None], id_signs[ids[t, i]]))[0]
+                id_y[1][t, i] = f64(rot_out(id_x[t, i][None], id_signs[ids[t, i]]))[0]
+        for what, a in (("x", x), ("signs", signs), ("y_in", f64(rot_in(x, signs))), ("y_out", f64(rot_out(x, signs))),
+                        ("ids", ids), ("id_signs", id_signs), ("id_x", id_x), ("id_y_in", id_y[0]), ("id_y_out", id_y[1])):
+            save(out / f"{name}.{what}.npy", a)
+        lines.append(f"rot {name} {n} {block} {F.hadamard_factors_np(block)[1].shape[0] if block & (block - 1) else 1}")
+
+    # power-of-two blocks: fwht_pow2_np and the signs, checked against the Inkling and Qwen4 torch forms
+    for n, block, dtype in ROT_POW2:
+        signs = random_signs(rng, block, dtype)
+        id_signs = random_signs(rng, (ROT_SLOTS, block), dtype)
+
+        def rot_in(x, s, block=block):
+            y = C.fwht_pow2_np((x.reshape(-1, block) * s.astype(np.float32))).reshape(x.shape)
+            ts = torch.from_numpy(s.astype(np.float32))
+            alt = Q4._block16_rht_in(torch.from_numpy(x), ts) if block == 16 and x.shape[-1] != 16 else \
+                F.rht_in(torch.from_numpy(x), ts)
+            assert np.allclose(y, alt.numpy(), atol=2e-5), "rotation references disagree"
+            return y
+
+        def rot_out(x, s, block=block):
+            y = (C.fwht_pow2_np(x.reshape(-1, block)) * s.astype(np.float32)).reshape(x.shape)
+            if block == x.shape[-1]:
+                alt = F.rht_out(torch.from_numpy(x), torch.from_numpy(s.astype(np.float32)))
+                assert np.allclose(y, alt.numpy(), atol=2e-5), "rotation references disagree"
+            return y
+
+        save_rot(f"rot_{n}_b{block}", n, block, signs, id_signs, rot_in, rot_out)
+
+    # Paley widths: formats._rht_in / _rht_out with LAMQ's factors
+    for n, dtype in ROT_PALEY:
+        A, B = F._factors(n, torch.device("cpu"))
+        assert B.shape[0] in (12, 72) and A.shape[0] * B.shape[0] == n
+        signs = random_signs(rng, n, dtype)
+        id_signs = random_signs(rng, (ROT_SLOTS, n), dtype)
+        rot_in = lambda x, s, A=A, B=B: F._rht_in(torch.from_numpy(x), torch.from_numpy(s.astype(np.float32)), A, B)
+        rot_out = lambda x, s, A=A, B=B: F._rht_out(torch.from_numpy(x), torch.from_numpy(s.astype(np.float32)), A, B)
+        save_rot(f"rot_{n}_paley", n, n, signs, id_signs, rot_in, rot_out)
+
+    # whole linears
+    m, n, r = 512, 2048, 16
+    for fmt in ("rtr3", "lm6"):
+        kind, k, g, log2K = FORMATS[fmt]
+        name = f"lin_{fmt}_{m}x{n}"
+        codes = random_codes(rng, fmt, (m,), n)
+        scales = rng.uniform(0.5, 2.0, size=m).astype(np.float16)
+        table = random_table(rng, fmt)
+        Qm = torch.from_numpy(decode(fmt, codes, scales, table, n))
+        s_in = random_signs(rng, n, np.int8)
+        s_out = random_signs(rng, m, np.int8)
+        row_scale = rng.uniform(0.8, 1.25, size=m).astype(np.float32)
+        lora_a = (rng.standard_normal((r, n)) / np.sqrt(n)).astype(np.float16)
+        lora_b = rng.standard_normal((m, r)).astype(np.float16)
+        x = rng.standard_normal((3, n)).astype(np.float32)
+        x64 = x.astype(np.float64)
+        W_in = f64(F.effective_weight(Qm, torch.from_numpy(s_in)))
+        W = f64(F.effective_weight(Qm, torch.from_numpy(s_in), torch.from_numpy(s_out)))
+        y = (x64 @ W.T) * row_scale.astype(np.float64) + (x64 @ lora_a.astype(np.float64).T) @ lora_b.astype(np.float64).T
+        # the same through LAMQ's Qwen4 linear, which is what the port has to reproduce
+        lin = Q4.PackedQwen4Linear(fmt, (m, n), {"codes": torch.from_numpy(codes.view(np.int32) if codes.dtype == np.uint32 else codes),
+                                                 "scales": torch.from_numpy(scales), "lut": torch.from_numpy(table.reshape(-1) if kind == 2 else table),
+                                                 "s_in": torch.from_numpy(s_in), "s_out": torch.from_numpy(s_out)},
+                                   {}, torch.device("cpu"), lora_A=torch.from_numpy(lora_a), lora_B=torch.from_numpy(lora_b),
+                                   row_scale=torch.from_numpy(row_scale))
+        y_rt = lin(torch.from_numpy(x)).numpy()
+        err = np.abs(y_rt - y).max() / np.abs(y).max()
+        assert err < 1e-5, f"{name}: effective weight and the Qwen4 linear disagree ({err:.2e})"
+        for what, a in (("codes", codes), ("scales", scales), ("table", table), ("s_in", s_in), ("s_out", s_out),
+                        ("row_scale", row_scale), ("lora_a", lora_a), ("lora_b", lora_b), ("x", x),
+                        ("y_q", x64 @ f64(Qm).T), ("y_plain", x64 @ W_in.T), ("y", y)):
+            save(out / f"{name}.{what}.npy", a)
+        lines.append(f"lin {name} {kind} {k} {g} {log2K} {m} {n}")
+
+    # a MoE side: 6 experts in two slabs of different formats
+    m, n, n_expert = 256, 512, 6
+    name = f"exp_{m}x{n}"
+    slabs = ("ht2", "rtr3")
+    where = [(0, 0), (1, 0), (1, 1), (0, 1), (0, 2), (1, 2)]  # expert -> (slab, slot)
+    eids = np.array([[4, 1, 0, 5], [2, 3, 3, 0]], dtype=np.int32)  # [T = 2, 4 experts per token]
+    x = rng.standard_normal((*eids.shape, n)).astype(np.float32)
+    s_in = random_signs(rng, n, np.int8)
+    Qs, s_in_e, s_out_e = [], [], []
+    for i, fmt in enumerate(slabs):
+        codes = random_codes(rng, fmt, (3, m), n)
+        scales = rng.uniform(0.5, 2.0, size=(3, m)).astype(np.float16)
+        table = random_table(rng, fmt)
+        Qs.append(torch.from_numpy(decode(fmt, codes, scales, table, n)))
+        s_in_e.append(random_signs(rng, (3, n), np.int8))
+        s_out_e.append(random_signs(rng, (3, m), np.int8))
+        slot_map = np.array([[s if p == i else -1 for p, s in where]], dtype=np.int32).reshape(n_expert)
+        for what, a in (("codes", codes), ("scales", scales), ("table", table), ("map", slot_map),
+                        ("s_in", s_in_e[i]), ("s_out", s_out_e[i])):
+            save(out / f"{name}.p{i}_{what}.npy", a)
+    y_shared = np.zeros((*eids.shape, m))
+    y_each = np.zeros((*eids.shape, m))
+    for t, i in np.ndindex(*eids.shape):
+        p, s = where[eids[t, i]]
+        xt = torch.from_numpy(x[t, i][None])
+        so = torch.from_numpy(s_out_e[p][s])
+        y_shared[t, i] = f64(F.rht_out(F.rht_in(xt, torch.from_numpy(s_in)) @ Qs[p][s].T, so))[0]
+        y_each[t, i] = f64(F.rht_out(F.rht_in(xt, torch.from_numpy(s_in_e[p][s])) @ Qs[p][s].T, so))[0]
+    for what, a in (("s_in", s_in), ("ids", eids), ("x", x), ("y_shared", y_shared), ("y_each", y_each)):
+        save(out / f"{name}.{what}.npy", a)
+    lines.append(f"exp {name} {m} {n} {n_expert} " + " ".join(" ".join(str(v) for v in FORMATS[f]) for f in slabs))
+
+    (out / "manifest.txt").write_text("\n".join(lines) + "\n")
+    print(f"golden-m3: {len(lines)} cases in {out}")
+
+
 def cmd_inkling_fixture(out):
     import shutil
     from runtime_cuda.tests.fixture import build_mini_packed_dir
@@ -165,6 +326,7 @@ def cmd_inkling_fixture(out):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in ("golden", "inkling-fixture"):
+    cmds = {"golden": cmd_golden, "golden-m3": cmd_golden_m3, "inkling-fixture": cmd_inkling_fixture}
+    if len(sys.argv) != 3 or sys.argv[1] not in cmds:
         sys.exit(__doc__)
-    {"golden": cmd_golden, "inkling-fixture": cmd_inkling_fixture}[sys.argv[1]](Path(sys.argv[2]))
+    cmds[sys.argv[1]](Path(sys.argv[2]))

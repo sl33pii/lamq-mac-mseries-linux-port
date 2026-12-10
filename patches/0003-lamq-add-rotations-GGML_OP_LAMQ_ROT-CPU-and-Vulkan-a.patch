@@ -1,0 +1,1815 @@
+From 96b3a53717fb4e140be6d7675ea555b14fc7e50a Mon Sep 17 00:00:00 2001
+From: sl33pii <45739759+sl33pii@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 00:53:59 -0300
+Subject: [PATCH 3/3] lamq: add rotations (GGML_OP_LAMQ_ROT, CPU and Vulkan)
+ and the packed-weight graph hooks
+
+GGML_OP_LAMQ_ROT is the randomized Hadamard rotation of a LAMQ matrix: Sylvester
+blocks on the CPU and on Vulkan (one workgroup per column, in shared memory),
+Sylvester x Paley-12/72 on the CPU. Signs are f32, f16 or i8, one vector or one
+per slot selected by ids.
+
+llama_lamq is the side table of packed weights, keyed by the tensor that stands
+for them in the layers. build_lora_mm and build_lora_mm_id look a weight up
+there and emit ROT(in) -> LAMQ_MUL_MAT -> ROT(out) -> row scale -> adapter.
+
+The Vulkan mat-vec now refuses byte codes that do not start on a 32-bit word
+instead of asserting at dispatch.
+
+test-lamq-rot checks all of it against golden vectors of the reference runtime.
+---
+ ggml/include/ggml.h                           |  32 ++
+ ggml/src/ggml-backend-meta.cpp                |   3 +-
+ ggml/src/ggml-cpu/ggml-cpu.c                  |   5 +
+ ggml/src/ggml-cpu/ops.cpp                     | 130 +++++
+ ggml/src/ggml-cpu/ops.h                       |   1 +
+ ggml/src/ggml-vulkan/ggml-vulkan-common.h     |   2 +
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |  13 +
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |   2 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 110 ++++
+ .../ggml-vulkan/vulkan-shaders/lamq_rot.comp  |  95 ++++
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   4 +
+ ggml/src/ggml.c                               |  79 ++-
+ src/CMakeLists.txt                            |   1 +
+ src/llama-graph.cpp                           |  26 +-
+ src/llama-lamq.cpp                            | 103 ++++
+ src/llama-lamq.h                              |  69 +++
+ src/llama-model.h                             |   4 +
+ tests/CMakeLists.txt                          |   3 +
+ tests/lamq-test.h                             | 139 +++++
+ tests/test-lamq-ops.cpp                       | 124 +----
+ tests/test-lamq-rot.cpp                       | 516 ++++++++++++++++++
+ 21 files changed, 1328 insertions(+), 133 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/lamq_rot.comp
+ create mode 100644 src/llama-lamq.cpp
+ create mode 100644 src/llama-lamq.h
+ create mode 100644 tests/lamq-test.h
+ create mode 100644 tests/test-lamq-rot.cpp
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index c6a4b58..24b44bc 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -417,6 +417,7 @@ extern "C" {
+         GGML_OP_TOP_K_MASK,
+         GGML_OP_LAMQ_MUL_MAT,
+         GGML_OP_LAMQ_DEQUANT,
++        GGML_OP_LAMQ_ROT,
+ 
+         GGML_OP_UNARY,
+ 
+@@ -2658,6 +2659,37 @@ extern "C" {
+             struct ggml_lamq_format fmt,
+             int64_t                 n);
+ 
++    // Randomized Hadamard rotation of a LAMQ matrix, applied to the first dimension in blocks.
++    //
++    // H = S (x) P is a Hadamard matrix of order `block`: S is the Sylvester matrix of order block / paley and P is
++    // [[1]] for paley = 1, else the Paley matrix of order paley = q + 1 (q prime, q = 3 mod 4; 12 and 72 in the
++    // packs): P = I + [[0, 1], [-1, C]] with C[r, c] = chi((c - r) mod q), the quadratic character.
++    // Element i of a block is (i / paley, i % paley).
++    //
++    //   IN:  res = H (signs * x) / sqrt(block)      the input of a packed matrix
++    //   OUT: res = signs * (H^T x) / sqrt(block)    its output; undoes IN for the same signs
++    //
++    // x:     [n, ...] f32, block divides n; with ids [n, n_ids, n_tokens]
++    // signs: [block] or [block, n_slots], f32, f16 or i8
++    // ids:   [n_ids, n_tokens] i32, can be NULL: the slot whose signs each column takes. A negative id gives zeros.
++    // res:   the shape of x
++
++    enum ggml_lamq_rot_dir {
++        GGML_LAMQ_ROT_IN  = 0,
++        GGML_LAMQ_ROT_OUT = 1,
++    };
++
++    // the Paley order LAMQ uses for a block of n (1: Sylvester only), 0 if it has no construction for n
++    GGML_API int32_t ggml_lamq_rot_paley(int64_t n);
++
++    GGML_API struct ggml_tensor * ggml_lamq_rot(
++            struct ggml_context   * ctx,
++            struct ggml_tensor    * x,
++            struct ggml_tensor    * signs,
++            struct ggml_tensor    * ids,
++            enum ggml_lamq_rot_dir  dir,
++            int32_t                 paley);
++
+     // custom operators
+ 
+     typedef void (*ggml_custom1_op_t)(struct ggml_tensor * dst , const struct ggml_tensor * a, int ith, int nth, void * userdata);
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index c4f0d8f..cc4feb7 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -1193,7 +1193,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+             case GGML_OP_DSV4_HC_POST:
+             case GGML_OP_TOP_K_MASK:
+             case GGML_OP_LAMQ_MUL_MAT:
+-            case GGML_OP_LAMQ_DEQUANT: {
++            case GGML_OP_LAMQ_DEQUANT:
++            case GGML_OP_LAMQ_ROT: {
+                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+             } break;
+             case GGML_OP_UNARY: {
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index c379b6e..94eaca9 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2271,6 +2271,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+             {
+                 ggml_compute_forward_lamq_dequant(params, tensor);
+             } break;
++        case GGML_OP_LAMQ_ROT:
++            {
++                ggml_compute_forward_lamq_rot(params, tensor);
++            } break;
+         case GGML_OP_MAP_CUSTOM1:
+             {
+                 ggml_compute_forward_map_custom1(params, tensor);
+@@ -2456,6 +2460,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+         case GGML_OP_TOP_K_MASK:
+         case GGML_OP_LAMQ_MUL_MAT:
+         case GGML_OP_LAMQ_DEQUANT:
++        case GGML_OP_LAMQ_ROT:
+             {
+                 n_tasks = n_threads;
+             } break;
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index a1363f6..04bf93b 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -12156,6 +12156,136 @@ void ggml_compute_forward_lamq_dequant(
+     }
+ }
+ 
++// ggml_compute_forward_lamq_rot
++
++static float lamq_sign(const ggml_tensor * signs, int64_t i) {
++    switch (signs->type) {
++        case GGML_TYPE_F32: return ((const float *) signs->data)[i];
++        case GGML_TYPE_F16: return GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *) signs->data)[i]);
++        case GGML_TYPE_I8:  return (float) ((const int8_t *) signs->data)[i];
++        default: GGML_ABORT("unsupported signs type");
++    }
++}
++
++void ggml_compute_forward_lamq_rot(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const ggml_tensor * x     = dst->src[0];
++    const ggml_tensor * signs = dst->src[1];
++    const ggml_tensor * ids   = dst->src[2];
++
++    const bool    out   = ggml_get_op_params_i32(dst, 0) == GGML_LAMQ_ROT_OUT;
++    const int64_t paley = ggml_get_op_params_i32(dst, 1);
++
++    GGML_ASSERT(x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(ggml_is_contiguous(x) && ggml_is_contiguous(dst) && ggml_is_contiguous(signs));
++    GGML_ASSERT(!ids || ggml_is_contiguous(ids));
++
++    const int64_t n        = x->ne[0];
++    const int64_t block    = signs->ne[0];
++    const int64_t n_slots  = signs->ne[1];
++    const int64_t n_blocks = n / block;
++    const int64_t n_units  = ggml_nelements(x) / block; // a unit is one block of one column
++    const float   scale    = 1.0f / sqrtf((float) block);
++
++    const int64_t iu0 = (n_units * params->ith) / params->nth;
++    const int64_t iu1 = (n_units * (params->ith + 1)) / params->nth;
++
++    const int32_t * id_data = ids ? (const int32_t *) ids->data : nullptr;
++
++    // Paley matrix P[r, c] of order paley, as signs (see ggml.h)
++    std::vector<int8_t> P;
++    std::vector<float>  tmp;
++    if (paley > 1 && iu0 < iu1) {
++        const int64_t q = paley - 1;
++        std::vector<int8_t> chi(q, -1);
++        chi[0] = 0;
++        for (int64_t v = 1; v < q; v++) {
++            chi[(v * v) % q] = 1;
++        }
++        P.resize(paley * paley);
++        tmp.resize(paley);
++        for (int64_t r = 0; r < paley; r++) {
++            for (int64_t c = 0; c < paley; c++) {
++                int8_t v;
++                if (r == 0) {
++                    v = 1; // P[0, 0] = 1 is the identity's
++                } else if (c == 0) {
++                    v = -1;
++                } else {
++                    v = r == c ? 1 : chi[((c - r) % q + q) % q];
++                }
++                P[r * paley + c] = v;
++            }
++        }
++    }
++
++    for (int64_t u = iu0; u < iu1; u++) {
++        const int64_t col  = u / n_blocks;
++        const float * src  = (const float *) x->data + u * block;
++        float *       d    = (float *) dst->data + u * block;
++        const int64_t slot = id_data ? id_data[col] : 0;
++
++        if (slot < 0 || slot >= n_slots) {
++            memset(d, 0, block * sizeof(float));
++            continue;
++        }
++        const int64_t s0 = slot * block;
++
++        if (out) {
++            memcpy(d, src, block * sizeof(float));
++        } else {
++            for (int64_t i = 0; i < block; i++) {
++                d[i] = src[i] * lamq_sign(signs, s0 + i);
++            }
++        }
++
++        if (paley > 1) {
++            // IN: P v, OUT: P^T v, on every group of paley values
++            for (int64_t b = 0; b < block; b += paley) {
++                float * v = d + b;
++                for (int64_t r = 0; r < paley; r++) {
++                    float sum = 0.0f;
++                    if (out) {
++                        for (int64_t c = 0; c < paley; c++) {
++                            sum += (float) P[c * paley + r] * v[c];
++                        }
++                    } else {
++                        const int8_t * row = P.data() + r * paley;
++                        for (int64_t c = 0; c < paley; c++) {
++                            sum += (float) row[c] * v[c];
++                        }
++                    }
++                    tmp[r] = sum;
++                }
++                memcpy(v, tmp.data(), paley * sizeof(float));
++            }
++        }
++
++        // Sylvester butterflies across the groups
++        for (int64_t h = paley; h < block; h *= 2) {
++            for (int64_t i = 0; i < block; i += 2 * h) {
++                for (int64_t j = i; j < i + h; j++) {
++                    const float a = d[j];
++                    const float b = d[j + h];
++                    d[j]     = a + b;
++                    d[j + h] = a - b;
++                }
++            }
++        }
++
++        if (out) {
++            for (int64_t i = 0; i < block; i++) {
++                d[i] *= scale * lamq_sign(signs, s0 + i);
++            }
++        } else {
++            for (int64_t i = 0; i < block; i++) {
++                d[i] *= scale;
++            }
++        }
++    }
++}
++
+ // ggml_compute_forward_rwkv_wkv7
+ 
+ static void ggml_compute_forward_rwkv_wkv7_f32(
+diff --git a/ggml/src/ggml-cpu/ops.h b/ggml/src/ggml-cpu/ops.h
+index 29499cc..50fd2f6 100644
+--- a/ggml/src/ggml-cpu/ops.h
++++ b/ggml/src/ggml-cpu/ops.h
+@@ -111,6 +111,7 @@ void ggml_compute_forward_dsv4_hc_post(const struct ggml_compute_params * params
+ void ggml_compute_forward_top_k_mask(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_lamq_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_lamq_dequant(const struct ggml_compute_params * params, struct ggml_tensor * dst);
++void ggml_compute_forward_lamq_rot(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_map_custom1(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_map_custom2(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_map_custom3(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+index 4ae2373..802d44b 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -123,6 +123,8 @@ bool ggml_vk_can_use_fwht(const ggml_backend_vk_context * ctx, const ggml_tensor
+ void ggml_vk_fwht(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src, ggml_tensor * dst);
+ bool ggml_vk_lamq_mul_mat_supported(const vk_device& device, const ggml_tensor * dst);
+ void ggml_vk_lamq_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
++bool ggml_vk_lamq_rot_supported(const vk_device& device, const ggml_tensor * dst);
++void ggml_vk_lamq_rot(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
+ void ggml_vk_get_rows(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+ void ggml_vk_get_rows_back(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+ void ggml_vk_acc(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index 31cecef..6ed2eb2 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -230,6 +230,19 @@ struct vk_op_lamq_mul_mat_vec_push_constants {
+     uint32_t d_offset;
+ };
+ 
++struct vk_op_lamq_rot_push_constants {
++    uint32_t n;
++    uint32_t block;
++    uint32_t n_slots;
++    uint32_t has_ids;
++    uint32_t dir;
++    float    scale;
++    uint32_t x_offset;
++    uint32_t signs_offset;
++    uint32_t ids_offset;
++    uint32_t d_offset;
++};
++
+ struct vk_op_dsv4_hc_comb_push_constants {
+     uint32_t n_tokens;
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 5f04683..d8a04fc 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1022,6 +1022,8 @@ struct vk_device_struct {
+     vk_pipeline pipeline_fwht_f16[num_fwht_pipelines];
+     uint32_t    fwht_rows_per_wg[num_fwht_pipelines] = {};
+     vk_pipeline pipeline_lamq_mul_mat_vec[3][2][2]; // [ggml_lamq_kind][table is f16][scales are f16]
++    vk_pipeline pipeline_lamq_rot[3];               // signs are f32, f16, i8
++    uint32_t    lamq_rot_n_max = 0;                 // values of a column the rotation shader holds
+     vk_pipeline pipeline_cumsum_f32;
+     vk_pipeline pipeline_cumsum_small_f32;
+     vk_pipeline pipeline_cumsum_multipass1_f32;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 59ba656..4e28d2d 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4340,6 +4340,17 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         CREATE_LAMQ_MUL_MAT_VEC(GGML_LAMQ_KIND_LM, lm)
+ #undef CREATE_LAMQ_MUL_MAT_VEC
+     }
++    // LAMQ rotation: one workgroup holds a column in shared memory
++    {
++        const uint32_t wg_size = std::min(256u, device->properties.limits.maxComputeWorkGroupInvocations);
++        const uint32_t n_max   = std::min(8192u, device->properties.limits.maxComputeSharedMemorySize / (uint32_t)sizeof(float));
++        if (wg_size >= 32 && n_max >= 256) {
++            ggml_vk_create_pipeline(device, device->pipeline_lamq_rot[0], "lamq_rot_f32", lamq_rot_f32_len, lamq_rot_f32_data, "main", 4, sizeof(vk_op_lamq_rot_push_constants), {1, 1, 1}, { wg_size, n_max }, 1);
++            ggml_vk_create_pipeline(device, device->pipeline_lamq_rot[1], "lamq_rot_f16", lamq_rot_f16_len, lamq_rot_f16_data, "main", 4, sizeof(vk_op_lamq_rot_push_constants), {1, 1, 1}, { wg_size, n_max }, 1);
++            ggml_vk_create_pipeline(device, device->pipeline_lamq_rot[2], "lamq_rot_i8",  lamq_rot_i8_len,  lamq_rot_i8_data,  "main", 4, sizeof(vk_op_lamq_rot_push_constants), {1, 1, 1}, { wg_size, n_max }, 1);
++            device->lamq_rot_n_max = n_max;
++        }
++    }
+ 
+     // Intel Windows driver in range [32.0.101.8509, 32.0.101.8860) will crash when using fwht kernels so we gate that here
+     const bool can_use_fwht = device->driver_id != vk::DriverId::eIntelProprietaryWindows ||
+@@ -8510,6 +8521,11 @@ void ggml_vk_fwht(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
+     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src_buf, dst_buf }, pc, { workgroups_x, 1, 1 });
+ }
+ 
++// a tensor of bytes that a shader reads as 32-bit words has to start on a word of its buffer
++static bool ggml_vk_lamq_word_aligned(const ggml_tensor * t) {
++    return ggml_type_size(t->type) % 4 == 0 || (vk_tensor_offset(t) + t->view_offs) % 4 == 0;
++}
++
+ // the shader constants of lamq_mul_mat_vec.comp
+ static constexpr uint32_t lamq_mul_mat_vec_rows  = 4;
+ static constexpr uint32_t lamq_mul_mat_vec_chunk = 16;
+@@ -8566,6 +8582,10 @@ bool ggml_vk_lamq_mul_mat_supported(const vk_device& device, const ggml_tensor *
+     if (n * k > UINT32_MAX || ggml_nbytes(codes) / 4 > UINT32_MAX) {
+         return false;
+     }
++    // byte codes are read as words: they have to start on one
++    if (!ggml_vk_lamq_word_aligned(codes)) {
++        return false;
++    }
+ 
+     return true;
+ }
+@@ -8626,6 +8646,89 @@ void ggml_vk_lamq_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, ggm
+         { CEIL_DIV(m, lamq_mul_mat_vec_rows), n_cols, 1 });
+ }
+ 
++static int ggml_vk_lamq_rot_pipeline_idx(ggml_type signs_type) {
++    switch (signs_type) {
++        case GGML_TYPE_F32: return 0;
++        case GGML_TYPE_F16: return 1;
++        case GGML_TYPE_I8:  return 2;
++        default:            return -1;
++    }
++}
++
++bool ggml_vk_lamq_rot_supported(const vk_device& device, const ggml_tensor * dst) {
++    const ggml_tensor * x     = dst->src[0];
++    const ggml_tensor * signs = dst->src[1];
++    const ggml_tensor * ids   = dst->src[2];
++
++    const int idx = ggml_vk_lamq_rot_pipeline_idx(signs->type);
++    if (idx < 0 || device->pipeline_lamq_rot[idx] == nullptr) {
++        return false;
++    }
++    // Sylvester blocks only: the Paley orders stay on the CPU
++    if (ggml_get_op_params_i32(dst, 1) != 1) {
++        return false;
++    }
++    if (x->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_is_contiguous(signs)) {
++        return false;
++    }
++    if (ids && (ids->type != GGML_TYPE_I32 || !ggml_is_contiguous(ids))) {
++        return false;
++    }
++
++    const int64_t n     = x->ne[0];
++    const int64_t block = signs->ne[0];
++    // a column fits the shared memory of a workgroup; the shader pairs values, and reads i8 signs as words
++    if (n > device->lamq_rot_n_max || n % 2 != 0 || (block & (block - 1)) != 0) {
++        return false;
++    }
++    if (signs->type == GGML_TYPE_I8 && (block % 4 != 0 || !ggml_vk_lamq_word_aligned(signs))) {
++        return false;
++    }
++    if (ggml_nelements(x) / n > device->properties.limits.maxComputeWorkGroupCount[0] || ggml_nelements(x) > UINT32_MAX) {
++        return false;
++    }
++
++    return true;
++}
++
++void ggml_vk_lamq_rot(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
++    const ggml_tensor * x     = dst->src[0];
++    const ggml_tensor * signs = dst->src[1];
++    const ggml_tensor * ids   = dst->src[2];
++
++    vk_pipeline pipeline = ctx->device->pipeline_lamq_rot[ggml_vk_lamq_rot_pipeline_idx(signs->type)];
++    GGML_ASSERT(pipeline != nullptr);
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++
++    const uint32_t n      = (uint32_t)x->ne[0];
++    const uint32_t block  = (uint32_t)signs->ne[0];
++    const uint32_t n_cols = (uint32_t)(ggml_nelements(x) / n);
++
++    const vk_subbuffer x_buf     = ggml_vk_tensor_subbuffer(ctx, x, true);
++    const vk_subbuffer signs_buf = ggml_vk_tensor_subbuffer(ctx, signs, true);
++    const vk_subbuffer ids_buf   = ids ? ggml_vk_tensor_subbuffer(ctx, ids, true) : x_buf; // unused without ids
++    const vk_subbuffer dst_buf   = ggml_vk_tensor_subbuffer(ctx, dst, true);
++
++    // i8 signs are read as words
++    const uint32_t signs_unit = signs->type == GGML_TYPE_I8 ? 4u : (uint32_t)ggml_type_size(signs->type);
++    GGML_ASSERT(get_misalign_bytes(ctx, signs) % signs_unit == 0);
++
++    const vk_op_lamq_rot_push_constants pc = {
++        n,
++        block,
++        (uint32_t)signs->ne[1],
++        ids ? 1u : 0u,
++        (uint32_t)ggml_get_op_params_i32(dst, 0),
++        1.0f / std::sqrt((float)block),
++        get_misalign_bytes(ctx, x) / (uint32_t)sizeof(float),
++        get_misalign_bytes(ctx, signs) / signs_unit,
++        ids ? get_misalign_bytes(ctx, ids) / (uint32_t)sizeof(int32_t) : 0u,
++        get_misalign_bytes(ctx, dst) / (uint32_t)sizeof(float),
++    };
++
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, signs_buf, ids_buf, dst_buf }, pc, { n_cols, 1, 1 });
++}
++
+ static uint32_t ggml_vk_nb_elem(const ggml_tensor * t, int i) {
+     return (uint32_t)(t->nb[i] / ggml_type_size(t->type));
+ }
+@@ -15074,6 +15177,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+ 
+         break;
+ 
++    case GGML_OP_LAMQ_ROT:
++        ggml_vk_lamq_rot(ctx, compute_ctx, node);
++
++        break;
++
+     case GGML_OP_TOP_K_MASK:
+         ggml_vk_top_k_mask(ctx, compute_ctx, node);
+ 
+@@ -18438,6 +18546,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+             return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && op->src[0]->ne[0] == 64;
+         case GGML_OP_LAMQ_MUL_MAT:
+             return ggml_vk_lamq_mul_mat_supported(device, op);
++        case GGML_OP_LAMQ_ROT:
++            return ggml_vk_lamq_rot_supported(device, op);
+         case GGML_OP_LIGHTNING_INDEXER:
+             {
+                 const ggml_tensor * q = op->src[0];
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/lamq_rot.comp b/ggml/src/ggml-vulkan/vulkan-shaders/lamq_rot.comp
+new file mode 100644
+index 0000000..ec63809
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/lamq_rot.comp
+@@ -0,0 +1,95 @@
++#version 450
++
++// Randomized Hadamard rotation of a LAMQ matrix (GGML_OP_LAMQ_ROT, see ggml.h), Sylvester blocks only.
++//
++// One workgroup transforms one column of n values, which it keeps in shared memory: all blocks of the
++// column go through the log2(block) butterfly stages together, a pair of values per step, with a
++// barrier between the stages.
++//   IN  (dir = 0): d = H (signs * x) * scale
++//   OUT (dir = 1): d = signs * (H x) * scale
++
++#extension GL_EXT_shader_16bit_storage : require
++
++layout(constant_id = 0) const uint WG_SIZE = 256;
++layout(constant_id = 1) const uint N_MAX   = 8192; // values of a column
++
++layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
++
++layout(push_constant) uniform parameter
++{
++    uint  n;            // values of a column, a multiple of block
++    uint  block;        // a power of two
++    uint  n_slots;      // sign vectors
++    uint  has_ids;      // 0: every column uses slot 0
++    uint  dir;
++    float scale;        // 1 / sqrt(block)
++    uint  x_offset;
++    uint  signs_offset;
++    uint  ids_offset;
++    uint  d_offset;
++};
++
++layout(binding = 0, std430) readonly buffer X { float data_x[]; };
++#ifdef SIGNS_I8
++layout(binding = 1, std430) readonly buffer S { uint data_s[]; }; // bytes, read as words
++#else
++layout(binding = 1, std430) readonly buffer S { SIGN_TYPE data_s[]; };
++#endif
++layout(binding = 2, std430) readonly buffer I { int data_ids[]; };
++layout(binding = 3, std430) writeonly buffer D { float data_d[]; };
++
++shared float sh[N_MAX];
++
++float sign_at(const uint i) {
++#ifdef SIGNS_I8
++    const uint b = data_s[signs_offset + (i >> 2)] >> ((i & 3u) * 8u);
++    return float(int(b << 24) >> 24);
++#else
++    return float(data_s[signs_offset + i]);
++#endif
++}
++
++void main() {
++    const uint tid = gl_LocalInvocationID.x;
++    const uint col = gl_WorkGroupID.x;
++
++    const int id = has_ids != 0u ? data_ids[ids_offset + col] : 0;
++    if (id < 0 || uint(id) >= n_slots) {
++        // no signs for this column: zeros
++        for (uint i = tid; i < n; i += WG_SIZE) {
++            data_d[d_offset + col * n + i] = 0.0;
++        }
++        return;
++    }
++    const uint s_base = uint(id) * block;
++
++    for (uint i = tid; i < n; i += WG_SIZE) {
++        float v = data_x[x_offset + col * n + i];
++        if (dir == 0u) {
++            v *= sign_at(s_base + (i & (block - 1u)));
++        }
++        sh[i] = v;
++    }
++    barrier();
++
++    for (uint h = 1u; h < block; h <<= 1) {
++        // pair p is (i, i + h), where i is p with a zero bit inserted at the position of h
++        for (uint p = tid; p < n / 2u; p += WG_SIZE) {
++            const uint  lo = p & (h - 1u);
++            const uint  i  = ((p - lo) << 1) | lo;
++            const float a  = sh[i];
++            const float b  = sh[i + h];
++            sh[i]     = a + b;
++            sh[i + h] = a - b;
++        }
++        barrier();
++    }
++
++    for (uint i = tid; i < n; i += WG_SIZE) {
++        float v = sh[i] * scale;
++        if (dir != 0u) {
++            v *= sign_at(s_base + (i & (block - 1u)));
++        }
++        data_d[d_offset + col * n + i] = v;
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 851dc86..358ec47 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1119,6 +1119,10 @@ void process_shaders() {
+             }
+         }
+     }
++    // LAMQ rotation: signs type
++    string_to_spv("lamq_rot_f32", "lamq_rot.comp", {{"SIGN_TYPE", "float"}});
++    string_to_spv("lamq_rot_f16", "lamq_rot.comp", {{"SIGN_TYPE", "float16_t"}});
++    string_to_spv("lamq_rot_i8",  "lamq_rot.comp", {{"SIGNS_I8", "1"}});
+     string_to_spv("count_equal_i32", "count_equal.comp", merge_maps(base_dict, {{"A_TYPE", "int"}, {"B_TYPE", "int"}, {"D_TYPE", "int"}}));
+     string_to_spv("dsv4_hc_comb_f32", "dsv4_hc_comb.comp", {});
+     string_to_spv("dsv4_hc_pre_f32",  "dsv4_hc_pre.comp",  {});
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index a3ced6c..56c255a 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1101,6 +1101,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "TOP_K_MASK",
+     "LAMQ_MUL_MAT",
+     "LAMQ_DEQUANT",
++    "LAMQ_ROT",
+ 
+     "UNARY",
+ 
+@@ -1122,7 +1123,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "SIGMOID_BACK",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
++static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+ 
+ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "none",
+@@ -1220,6 +1221,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "top_k_mask(mask, top_k, score, blocks, extra)",
+     "lamq_mul_mat(codes, x, scales, table, ids)",
+     "lamq_dequant(codes, scales, table)",
++    "lamq_rot(x, signs, ids)",
+ 
+     "unary(x)",
+ 
+@@ -1241,7 +1243,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "sigmoid_back(x)",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
++static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+ 
+ static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
+ 
+@@ -6995,6 +6997,79 @@ struct ggml_tensor * ggml_lamq_dequant(
+     return result;
+ }
+ 
++// ggml_lamq_rot
++
++static bool ggml_lamq_is_paley_prime(int64_t q) {
++    if (q < 3 || q % 4 != 3) {
++        return false;
++    }
++    for (int64_t d = 2; d * d <= q; d++) {
++        if (q % d == 0) {
++            return false;
++        }
++    }
++    return true;
++}
++
++int32_t ggml_lamq_rot_paley(int64_t n) {
++    if (n < 1) {
++        return 0;
++    }
++    // the largest power of two with a cofactor that is 1, 2 or a Paley order
++    int64_t p = n;
++    while (p % 2 == 0) {
++        p /= 2;
++    }
++    for (; p <= n && p <= INT32_MAX; p *= 2) {
++        if (p <= 2) {
++            return 1;
++        }
++        if (ggml_lamq_is_paley_prime(p - 1)) {
++            return (int32_t) p;
++        }
++    }
++    return 0;
++}
++
++struct ggml_tensor * ggml_lamq_rot(
++        struct ggml_context   * ctx,
++        struct ggml_tensor    * x,
++        struct ggml_tensor    * signs,
++        struct ggml_tensor    * ids,
++        enum ggml_lamq_rot_dir  dir,
++        int32_t                 paley) {
++    const int64_t n     = x->ne[0];
++    const int64_t block = signs->ne[0];
++
++    GGML_ASSERT(x->type == GGML_TYPE_F32);
++    GGML_ASSERT(signs->type == GGML_TYPE_F32 || signs->type == GGML_TYPE_F16 || signs->type == GGML_TYPE_I8);
++    GGML_ASSERT(signs->ne[2] == 1 && signs->ne[3] == 1);
++    GGML_ASSERT(dir == GGML_LAMQ_ROT_IN || dir == GGML_LAMQ_ROT_OUT);
++    GGML_ASSERT(block >= 1 && n % block == 0);
++    GGML_ASSERT(paley == 1 || ggml_lamq_is_paley_prime(paley - 1));
++    GGML_ASSERT(block % paley == 0 && ((block / paley) & (block / paley - 1)) == 0);
++
++    if (ids) {
++        GGML_ASSERT(ids->type == GGML_TYPE_I32);
++        GGML_ASSERT(ids->ne[2] == 1 && ids->ne[3] == 1);
++        GGML_ASSERT(x->ne[1] == ids->ne[0] && x->ne[2] == ids->ne[1] && x->ne[3] == 1);
++    } else {
++        GGML_ASSERT(signs->ne[1] == 1);
++    }
++
++    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, x->ne);
++
++    ggml_set_op_params_i32(result, 0, (int32_t) dir);
++    ggml_set_op_params_i32(result, 1, paley);
++
++    result->op     = GGML_OP_LAMQ_ROT;
++    result->src[0] = x;
++    result->src[1] = signs;
++    result->src[2] = ids;
++
++    return result;
++}
++
+ ////////////////////////////////////////////////////////////////////////////////
+ 
+ struct ggml_hash_set ggml_hash_set_new(size_t size) {
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 426c487..ed05e9f 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -22,6 +22,7 @@ set(LLAMA_CORE_SOURCES
+     llama-impl.cpp
+     llama-io.cpp
+     llama-kv-cache.cpp
++    llama-lamq.cpp
+     llama-kv-cache-iswa.cpp
+     llama-kv-cache-dsa.cpp
+     llama-kv-cache-dsa-iswa.cpp
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 8b2429f..850af74 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1908,15 +1908,21 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
+ ggml_tensor * llm_graph_context::build_lora_mm(
+           ggml_tensor * w,
+           ggml_tensor * cur) const {
+-    // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
+-    ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+-    ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
++    ggml_tensor * res;
++    if (const llama_lamq_weight * lq = model.lamq.find(w)) {
++        // a LAMQ packed weight: `w` only stands for it
++        res = llama_lamq_build_mm(ctx0, *lq, cur);
++    } else {
++        // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
++        ggml_tensor * cur_mm = build_hadamard_input(w, cur);
++        res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
+ 
+-    if (w->type == GGML_TYPE_NVFP4) {
+-        ggml_prec_set_acc(res, GGML_PREC_BF16);
+-    }
++        if (w->type == GGML_TYPE_NVFP4) {
++            ggml_prec_set_acc(res, GGML_PREC_BF16);
++        }
+ 
+-    prec_policy.apply(res, w);
++        prec_policy.apply(res, w);
++    }
+ 
+     for (const auto & lora : *loras) {
+         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
+@@ -1982,6 +1988,12 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+           ggml_tensor * ids,
+           ggml_tensor * slots,
+                  bool   cached) const {
++    if (const llama_lamq_weight * lq = model.lamq.find(w)) {
++        // LAMQ packed experts: `w` only stands for them. They are not in the MoE cache (the packed weight
++        // has its own slot maps), and LoRA adapters of experts are not supported.
++        return llama_lamq_build_mm_id(ctx0, *lq, cur, ids);
++    }
++
+     ggml_tensor * w_s = get_weight_scale(w);
+     ggml_tensor * x_s = get_input_scale(w);
+     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
+diff --git a/src/llama-lamq.cpp b/src/llama-lamq.cpp
+new file mode 100644
+index 0000000..e0b5ede
+--- /dev/null
++++ b/src/llama-lamq.cpp
+@@ -0,0 +1,103 @@
++#include "llama-lamq.h"
++
++#include "llama-impl.h"
++
++#include <stdexcept>
++
++static ggml_tensor * lamq_rot(ggml_context * ctx, ggml_tensor * x, ggml_tensor * signs, ggml_tensor * ids, ggml_lamq_rot_dir dir) {
++    const int32_t paley = ggml_lamq_rot_paley(signs->ne[0]);
++    if (paley == 0) {
++        throw std::runtime_error(format("lamq: no Hadamard construction for a rotation of width %lld", (long long) signs->ne[0]));
++    }
++    return ggml_lamq_rot(ctx, x, signs, ids, dir, paley);
++}
++
++ggml_tensor * llama_lamq_build_mm(
++        ggml_context * ctx,
++        const llama_lamq_weight & w,
++        ggml_tensor * cur) {
++    GGML_ASSERT(!w.parts.empty());
++
++    const int64_t n = cur->ne[0];
++
++    // the packed ops take [n, columns]
++    ggml_tensor * x = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx, cur);
++    x = ggml_reshape_2d(ctx, x, n, ggml_nelements(cur) / n);
++
++    ggml_tensor * x_rot = w.signs_in ? lamq_rot(ctx, x, w.signs_in, nullptr, GGML_LAMQ_ROT_IN) : x;
++
++    ggml_tensor * res = nullptr;
++    for (const llama_lamq_part & p : w.parts) {
++        GGML_ASSERT(p.slot_map == nullptr && p.signs_out == nullptr);
++        ggml_tensor * x_p = p.signs_in ? lamq_rot(ctx, x, p.signs_in, nullptr, GGML_LAMQ_ROT_IN) : x_rot;
++        ggml_tensor * y_p = ggml_lamq_mul_mat(ctx, p.codes, x_p, p.scales, p.table, nullptr, p.fmt);
++        res = res ? ggml_concat(ctx, res, y_p, 0) : y_p;
++    }
++
++    if (w.signs_out) {
++        res = lamq_rot(ctx, res, w.signs_out, nullptr, GGML_LAMQ_ROT_OUT);
++    }
++    if (w.row_scale) {
++        res = ggml_mul(ctx, res, w.row_scale);
++    }
++    if (w.lora_a && w.lora_b) {
++        // the adapter reads the input in the primal basis
++        res = ggml_add(ctx, res, ggml_mul_mat(ctx, w.lora_b, ggml_mul_mat(ctx, w.lora_a, x)));
++    }
++
++    return ggml_reshape_4d(ctx, res, res->ne[0], cur->ne[1], cur->ne[2], cur->ne[3]);
++}
++
++ggml_tensor * llama_lamq_build_mm_id(
++        ggml_context * ctx,
++        const llama_lamq_weight & w,
++        ggml_tensor * cur,
++        ggml_tensor * ids) {
++    GGML_ASSERT(!w.parts.empty());
++    // experts have no adapters
++    GGML_ASSERT(w.lora_a == nullptr && w.lora_b == nullptr);
++    GGML_ASSERT(cur->ne[1] == ids->ne[0] && cur->ne[2] == ids->ne[1] && cur->ne[3] == 1);
++
++    ggml_tensor * x = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx, cur);
++    ids = ggml_is_contiguous(ids) ? ids : ggml_cont(ctx, ids);
++
++    ggml_tensor * x_rot    = nullptr; // rotated with the signs of the weight
++    ggml_tensor * ids_flat = nullptr;
++
++    ggml_tensor * res = nullptr;
++    for (const llama_lamq_part & p : w.parts) {
++        ggml_tensor * slots = ids;
++        if (p.slot_map) {
++            if (!ids_flat) {
++                ids_flat = ggml_reshape_1d(ctx, ids, ggml_nelements(ids));
++            }
++            slots = ggml_reshape_2d(ctx, ggml_get_rows(ctx, p.slot_map, ids_flat), ids->ne[0], ids->ne[1]);
++        }
++
++        ggml_tensor * x_p = x;
++        if (p.signs_in) {
++            x_p = lamq_rot(ctx, x, p.signs_in, slots, GGML_LAMQ_ROT_IN);
++        } else if (w.signs_in) {
++            if (!x_rot) {
++                x_rot = lamq_rot(ctx, x, w.signs_in, nullptr, GGML_LAMQ_ROT_IN);
++            }
++            x_p = x_rot;
++        }
++
++        // columns of experts that are not in this part come out as zeros, also from the rotation
++        ggml_tensor * y_p = ggml_lamq_mul_mat(ctx, p.codes, x_p, p.scales, p.table, slots, p.fmt);
++        if (p.signs_out) {
++            y_p = lamq_rot(ctx, y_p, p.signs_out, slots, GGML_LAMQ_ROT_OUT);
++        }
++        res = res ? ggml_add(ctx, res, y_p) : y_p;
++    }
++
++    if (w.signs_out) {
++        res = lamq_rot(ctx, res, w.signs_out, nullptr, GGML_LAMQ_ROT_OUT);
++    }
++    if (w.row_scale) {
++        res = ggml_mul(ctx, res, w.row_scale);
++    }
++
++    return res;
++}
+diff --git a/src/llama-lamq.h b/src/llama-lamq.h
+new file mode 100644
+index 0000000..c2a1d35
+--- /dev/null
++++ b/src/llama-lamq.h
+@@ -0,0 +1,69 @@
++#pragma once
++
++#include "ggml.h"
++
++#include <unordered_map>
++#include <vector>
++
++// LookAtMyQuant (LAMQ) packed weights
++//
++// A packed matrix W [m, n] is stored as codes Q in a rotated basis (see ggml_lamq_mul_mat and ggml_lamq_rot):
++//
++//   W x = row_scale * R_out(Q R_in(x)) + B (A x)
++//
++// with every factor but Q optional. The arch code keeps using its weight tensors as handles: the loader
++// registers what belongs to a handle in llama_lamq, and build_lora_mm / build_lora_mm_id emit the ops.
++
++// rows of one format
++struct llama_lamq_part {
++    ggml_lamq_format fmt = {};
++
++    ggml_tensor * codes  = nullptr; // [row bytes, m] or [row bytes, m, n_slots]
++    ggml_tensor * scales = nullptr; // [m] or [m, n_slots]
++    ggml_tensor * table  = nullptr; // [g, K]
++
++    // input signs of these rows, in place of the weight's: [block], or [block, n_slots] for experts
++    ggml_tensor * signs_in = nullptr;
++
++    // experts only
++    ggml_tensor * signs_out = nullptr; // [m, n_slots], in place of the weight's
++    ggml_tensor * slot_map  = nullptr; // i32 [1, n_expert]: the slot of an expert in this part, -1 if it has none.
++                                       // nullptr: the ids are slots
++};
++
++struct llama_lamq_weight {
++    // a dense matrix is the rows of its parts, in order
++    // an expert is in one of the parts (one per format), the others give zeros for it
++    std::vector<llama_lamq_part> parts;
++
++    ggml_tensor * signs_in  = nullptr; // [block], block divides n
++    ggml_tensor * signs_out = nullptr; // [block], block divides m
++    ggml_tensor * row_scale = nullptr; // [m]
++    ggml_tensor * lora_a    = nullptr; // [n, r]
++    ggml_tensor * lora_b    = nullptr; // [r, m]
++};
++
++struct llama_lamq {
++    std::unordered_map<const ggml_tensor *, llama_lamq_weight> weights; // handle -> packed weight
++
++    const llama_lamq_weight * find(const ggml_tensor * w) const {
++        if (weights.empty()) {
++            return nullptr;
++        }
++        const auto it = weights.find(w);
++        return it == weights.end() ? nullptr : &it->second;
++    }
++};
++
++// W cur for cur [n, ...]: [m, ...]
++ggml_tensor * llama_lamq_build_mm(
++        ggml_context * ctx,
++        const llama_lamq_weight & w,
++        ggml_tensor * cur);
++
++// the experts ids [n_ids, n_tokens] applied to cur [n, n_ids, n_tokens]: [m, n_ids, n_tokens]
++ggml_tensor * llama_lamq_build_mm_id(
++        ggml_context * ctx,
++        const llama_lamq_weight & w,
++        ggml_tensor * cur,
++        ggml_tensor * ids);
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 56f432f..f9c7424 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -4,6 +4,7 @@
+ #include "llama-arch.h"
+ #include "llama-graph.h"
+ #include "llama-hparams.h"
++#include "llama-lamq.h"
+ #include "llama-memory.h"
+ #include "llama-vocab.h"
+ 
+@@ -828,6 +829,9 @@ struct llama_model {
+ 
+     llama_hadamard hdmd;
+ 
++    // LAMQ packed weights, by the tensor that stands for them in the layers
++    llama_lamq lamq;
++
+     llama_weight_scales w_scales;
+ 
+     // see llama_model_set_attn_rot
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index ff00ca5..5016c3d 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -380,6 +380,9 @@ llama_build_and_test(test-backend-tensor.cpp LINK ggml)
+ 
+ # LAMQ packed ops against golden vectors from the reference decoders: test-lamq-ops <golden dir> [backend]
+ llama_build(test-lamq-ops.cpp LINK ggml)
++# LAMQ rotations and the graphs of a packed weight: test-lamq-rot <golden dir> [backend]
++llama_build(test-lamq-rot.cpp LINK llama)
++target_include_directories(test-lamq-rot PRIVATE ${PROJECT_SOURCE_DIR}/src)
+ llama_build_and_test(test-sleep.cpp LINK ggml)
+ llama_build_and_test(test-backend-sched.cpp LINK ggml)
+ 
+diff --git a/tests/lamq-test.h b/tests/lamq-test.h
+new file mode 100644
+index 0000000..2ba3c5c
+--- /dev/null
++++ b/tests/lamq-test.h
+@@ -0,0 +1,139 @@
++// Helpers of the LAMQ op tests: .npy golden vectors, error measures, backends.
++
++#pragma once
++
++#include "ggml.h"
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <thread>
++#include <vector>
++
++struct npy {
++    std::string          descr;
++    std::vector<int64_t> shape;
++    std::vector<char>    data;
++
++    int64_t nelements() const {
++        int64_t n = 1;
++        for (int64_t d : shape) {
++            n *= d;
++        }
++        return n;
++    }
++};
++
++static npy npy_load(const std::string & path) {
++    std::ifstream f(path, std::ios::binary);
++    if (!f) {
++        fprintf(stderr, "cannot open %s\n", path.c_str());
++        exit(1);
++    }
++    char magic[8];
++    f.read(magic, 8);
++    GGML_ASSERT(f && memcmp(magic, "\x93NUMPY", 6) == 0);
++    uint32_t hlen = 0;
++    if (magic[6] == 1) {
++        uint16_t h16;
++        f.read((char *) &h16, 2);
++        hlen = h16;
++    } else {
++        f.read((char *) &hlen, 4);
++    }
++    std::string header(hlen, '\0');
++    f.read(&header[0], hlen);
++
++    npy res;
++    size_t p = header.find("'descr'");
++    GGML_ASSERT(p != std::string::npos);
++    p = header.find('\'', p + 7);
++    res.descr = header.substr(p + 1, header.find('\'', p + 1) - p - 1);
++    GGML_ASSERT(header.find("'fortran_order': False") != std::string::npos);
++    p = header.find('(', header.find("'shape'"));
++    const size_t end = header.find(')', p);
++    std::stringstream dims(header.substr(p + 1, end - p - 1));
++    std::string tok;
++    while (std::getline(dims, tok, ',')) {
++        if (tok.find_first_of("0123456789") != std::string::npos) {
++            res.shape.push_back(std::stoll(tok));
++        }
++    }
++    const size_t item = std::stoul(res.descr.substr(2));
++    res.data.resize(res.nelements() * item);
++    f.read(res.data.data(), res.data.size());
++    GGML_ASSERT(f);
++    return res;
++}
++
++static ggml_type npy_type(const npy & a) {
++    if (a.descr == "<f4") { return GGML_TYPE_F32; }
++    if (a.descr == "<f2") { return GGML_TYPE_F16; }
++    if (a.descr == "<u4" || a.descr == "<i4") { return GGML_TYPE_I32; }
++    if (a.descr == "|u1" || a.descr == "|i1") { return GGML_TYPE_I8; }
++    fprintf(stderr, "unsupported npy dtype %s\n", a.descr.c_str());
++    exit(1);
++}
++
++// input tensor with the reversed NumPy shape
++static ggml_tensor * new_input(ggml_context * ctx, const npy & a) {
++    int64_t ne[GGML_MAX_DIMS] = { 1, 1, 1, 1 };
++    const int n_dims = (int) a.shape.size();
++    GGML_ASSERT(n_dims >= 1 && n_dims <= GGML_MAX_DIMS);
++    for (int i = 0; i < n_dims; i++) {
++        ne[i] = a.shape[n_dims - 1 - i];
++    }
++    return ggml_new_tensor(ctx, npy_type(a), n_dims, ne);
++}
++
++// max|y - y_ref| / max|y_ref|, infinite if y has a NaN or an infinity
++static double rel_err(const std::vector<float> & y, const std::vector<double> & ref) {
++    GGML_ASSERT(y.size() == ref.size());
++    double max_diff = 0.0;
++    double max_ref  = 0.0;
++    for (size_t i = 0; i < y.size(); i++) {
++        if (!std::isfinite(y[i])) {
++            return INFINITY;
++        }
++        max_diff = std::max(max_diff, std::fabs((double) y[i] - ref[i]));
++        max_ref  = std::max(max_ref, std::fabs(ref[i]));
++    }
++    return max_diff / max_ref;
++}
++
++static std::vector<double> to_f64(const npy & a) {
++    GGML_ASSERT(a.descr == "<f8");
++    const double * d = (const double *) a.data.data();
++    return std::vector<double>(d, d + a.nelements());
++}
++
++static std::vector<float> get_f32(const ggml_tensor * t) {
++    GGML_ASSERT(t->type == GGML_TYPE_F32);
++    std::vector<float> res(ggml_nelements(t));
++    ggml_backend_tensor_get(t, res.data(), 0, ggml_nbytes(t));
++    return res;
++}
++
++static ggml_backend_t init_backend(const std::string & name) {
++    ggml_backend_dev_t dev = ggml_backend_dev_by_name(name.c_str());
++    if (!dev) {
++        fprintf(stderr, "no backend device named %s\n", name.c_str());
++        exit(1);
++    }
++    ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
++    GGML_ASSERT(backend);
++    auto set_n_threads = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_set_n_threads");
++    if (set_n_threads) {
++        set_n_threads(backend, std::min(4u, std::max(1u, std::thread::hardware_concurrency())));
++    }
++    printf("backend: %s (%s)\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));
++    return backend;
++}
+diff --git a/tests/test-lamq-ops.cpp b/tests/test-lamq-ops.cpp
+index 3844ba5..5b33157 100644
+--- a/tests/test-lamq-ops.cpp
++++ b/tests/test-lamq-ops.cpp
+@@ -17,9 +17,7 @@
+ //   ids3 [3, n_ids], id3_x [3, n], id3_y [3, n_ids, m], id3_xk [3, n_ids, n], id3_yk [3, n_ids, m]
+ //                                              (the same with 3 tokens, on id_codes and id_scales)
+ 
+-#include "ggml.h"
+-#include "ggml-alloc.h"
+-#include "ggml-backend.h"
++#include "lamq-test.h"
+ 
+ #include <algorithm>
+ #include <chrono>
+@@ -36,126 +34,6 @@
+ #include <thread>
+ #include <vector>
+ 
+-struct npy {
+-    std::string          descr;
+-    std::vector<int64_t> shape;
+-    std::vector<char>    data;
+-
+-    int64_t nelements() const {
+-        int64_t n = 1;
+-        for (int64_t d : shape) {
+-            n *= d;
+-        }
+-        return n;
+-    }
+-};
+-
+-static npy npy_load(const std::string & path) {
+-    std::ifstream f(path, std::ios::binary);
+-    if (!f) {
+-        fprintf(stderr, "cannot open %s\n", path.c_str());
+-        exit(1);
+-    }
+-    char magic[8];
+-    f.read(magic, 8);
+-    GGML_ASSERT(f && memcmp(magic, "\x93NUMPY", 6) == 0);
+-    uint32_t hlen = 0;
+-    if (magic[6] == 1) {
+-        uint16_t h16;
+-        f.read((char *) &h16, 2);
+-        hlen = h16;
+-    } else {
+-        f.read((char *) &hlen, 4);
+-    }
+-    std::string header(hlen, '\0');
+-    f.read(&header[0], hlen);
+-
+-    npy res;
+-    size_t p = header.find("'descr'");
+-    GGML_ASSERT(p != std::string::npos);
+-    p = header.find('\'', p + 7);
+-    res.descr = header.substr(p + 1, header.find('\'', p + 1) - p - 1);
+-    GGML_ASSERT(header.find("'fortran_order': False") != std::string::npos);
+-    p = header.find('(', header.find("'shape'"));
+-    const size_t end = header.find(')', p);
+-    std::stringstream dims(header.substr(p + 1, end - p - 1));
+-    std::string tok;
+-    while (std::getline(dims, tok, ',')) {
+-        if (tok.find_first_of("0123456789") != std::string::npos) {
+-            res.shape.push_back(std::stoll(tok));
+-        }
+-    }
+-    const size_t item = std::stoul(res.descr.substr(2));
+-    res.data.resize(res.nelements() * item);
+-    f.read(res.data.data(), res.data.size());
+-    GGML_ASSERT(f);
+-    return res;
+-}
+-
+-static ggml_type npy_type(const npy & a) {
+-    if (a.descr == "<f4") { return GGML_TYPE_F32; }
+-    if (a.descr == "<f2") { return GGML_TYPE_F16; }
+-    if (a.descr == "<u4" || a.descr == "<i4") { return GGML_TYPE_I32; }
+-    if (a.descr == "|u1" || a.descr == "|i1") { return GGML_TYPE_I8; }
+-    fprintf(stderr, "unsupported npy dtype %s\n", a.descr.c_str());
+-    exit(1);
+-}
+-
+-// input tensor with the reversed NumPy shape
+-static ggml_tensor * new_input(ggml_context * ctx, const npy & a) {
+-    int64_t ne[GGML_MAX_DIMS] = { 1, 1, 1, 1 };
+-    const int n_dims = (int) a.shape.size();
+-    GGML_ASSERT(n_dims >= 1 && n_dims <= GGML_MAX_DIMS);
+-    for (int i = 0; i < n_dims; i++) {
+-        ne[i] = a.shape[n_dims - 1 - i];
+-    }
+-    return ggml_new_tensor(ctx, npy_type(a), n_dims, ne);
+-}
+-
+-// max|y - y_ref| / max|y_ref|, infinite if y has a NaN or an infinity
+-static double rel_err(const std::vector<float> & y, const std::vector<double> & ref) {
+-    GGML_ASSERT(y.size() == ref.size());
+-    double max_diff = 0.0;
+-    double max_ref  = 0.0;
+-    for (size_t i = 0; i < y.size(); i++) {
+-        if (!std::isfinite(y[i])) {
+-            return INFINITY;
+-        }
+-        max_diff = std::max(max_diff, std::fabs((double) y[i] - ref[i]));
+-        max_ref  = std::max(max_ref, std::fabs(ref[i]));
+-    }
+-    return max_diff / max_ref;
+-}
+-
+-static std::vector<double> to_f64(const npy & a) {
+-    GGML_ASSERT(a.descr == "<f8");
+-    const double * d = (const double *) a.data.data();
+-    return std::vector<double>(d, d + a.nelements());
+-}
+-
+-static std::vector<float> get_f32(const ggml_tensor * t) {
+-    GGML_ASSERT(t->type == GGML_TYPE_F32);
+-    std::vector<float> res(ggml_nelements(t));
+-    ggml_backend_tensor_get(t, res.data(), 0, ggml_nbytes(t));
+-    return res;
+-}
+-
+-static ggml_backend_t init_backend(const std::string & name) {
+-    ggml_backend_dev_t dev = ggml_backend_dev_by_name(name.c_str());
+-    if (!dev) {
+-        fprintf(stderr, "no backend device named %s\n", name.c_str());
+-        exit(1);
+-    }
+-    ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+-    GGML_ASSERT(backend);
+-    auto set_n_threads = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_set_n_threads");
+-    if (set_n_threads) {
+-        set_n_threads(backend, std::min(4u, std::max(1u, std::thread::hardware_concurrency())));
+-    }
+-    printf("backend: %s (%s)\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));
+-    return backend;
+-}
+-
+ enum { CODES, SCALES, TABLE, X1, X5, ID_CODES, ID_SCALES, IDS, ID_X, ID_XK, IDS3, ID3_X, ID3_XK, N_IN };
+ static const char * in_names[N_IN] = { "codes", "scales", "table", "x1", "x5", "id_codes", "id_scales", "ids", "id_x", "id_xk", "ids3", "id3_x", "id3_xk" };
+ 
+diff --git a/tests/test-lamq-rot.cpp b/tests/test-lamq-rot.cpp
+new file mode 100644
+index 0000000..4af6774
+--- /dev/null
++++ b/tests/test-lamq-rot.cpp
+@@ -0,0 +1,516 @@
++// Checks GGML_OP_LAMQ_ROT and the graphs that llama-lamq builds for a packed weight (rotations, packed
++// mat-vec, row scale, adapter) against golden vectors produced by the reference runtime.
++//
++// usage: test-lamq-rot <golden dir> [backend name, default CPU]
++//
++// <golden dir>/manifest.txt has one case per line; `tools/lamq_ref.py golden-m3` writes it and describes
++// the files of a case:
++//   rot <name> <n> <block> <paley>              rotations, with and without ids
++//   lin <name> <kind> <k> <g> <log2K> <m> <n>   a whole linear through llama_lamq_build_mm
++//   exp <name> <m> <n> <n_expert> <format> <format>   a MoE side of two slabs through llama_lamq_build_mm_id
++//
++// The CPU backend is compared with the reference: rotations at 1e-5, whole linears at 1e-4.
++// Another backend is compared with the reference at 1e-4 and has to take every op of the graphs itself.
++// The Paley rotations are for the CPU only: there the other backend has to refuse the op.
++
++#include "lamq-test.h"
++
++#include "llama-lamq.h"
++
++#include <cinttypes>
++#include <map>
++
++// the inputs of a case on one backend
++struct inputs {
++    ggml_context *        ctx;
++    ggml_backend_t        backend;
++    ggml_backend_buffer_t buf = nullptr;
++    std::vector<std::pair<ggml_tensor *, std::vector<char>>> pending;
++
++    inputs(ggml_backend_t backend) : backend(backend) {
++        ggml_init_params ip = { ggml_tensor_overhead() * 128, nullptr, true };
++        ctx = ggml_init(ip);
++    }
++
++    ~inputs() {
++        ggml_backend_buffer_free(buf);
++        ggml_free(ctx);
++    }
++
++    // tensor with the reversed NumPy shape
++    ggml_tensor * add(const npy & a) {
++        ggml_tensor * t = new_input(ctx, a);
++        pending.push_back({ t, a.data });
++        return t;
++    }
++
++    ggml_tensor * add(ggml_type type, std::vector<int64_t> ne, const void * data) {
++        ggml_tensor * t = ggml_new_tensor(ctx, type, (int) ne.size(), ne.data());
++        pending.push_back({ t, std::vector<char>((const char *) data, (const char *) data + ggml_nbytes(t)) });
++        return t;
++    }
++
++    // the same data as a view that starts pad_bytes into a larger tensor
++    ggml_tensor * add_view(ggml_type type, std::vector<int64_t> ne, const void * data, size_t pad_bytes) {
++        GGML_ASSERT(ne.size() <= 2);
++        int64_t n_elements = 1;
++        for (int64_t d : ne) {
++            n_elements *= d;
++        }
++        const size_t item = ggml_type_size(type);
++        ggml_tensor * parent = ggml_new_tensor_1d(ctx, type, n_elements + (pad_bytes + item - 1) / item + 3);
++        ggml_tensor * t = ne.size() == 1 ?
++            ggml_view_1d(ctx, parent, ne[0], pad_bytes) :
++            ggml_view_2d(ctx, parent, ne[0], ne[1], ne[0] * item, pad_bytes);
++        pending.push_back({ parent, std::vector<char>(ggml_nbytes(parent), 0x55) });
++        pending.push_back({ t, std::vector<char>((const char *) data, (const char *) data + ggml_nbytes(t)) });
++        return t;
++    }
++
++    void alloc() {
++        buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
++        GGML_ASSERT(buf);
++        for (const auto & p : pending) {
++            GGML_ASSERT(ggml_nbytes(p.first) == p.second.size());
++            ggml_backend_tensor_set(p.first, p.second.data(), 0, p.second.size());
++        }
++    }
++};
++
++// compute the outputs on the backend alone; false if it does not take every op (then `refused` names one)
++static bool compute(ggml_backend_t backend, ggml_context * ctx, const std::vector<ggml_tensor *> & outputs,
++        std::vector<std::vector<float>> & results, std::string & refused) {
++    ggml_cgraph * gf = ggml_new_graph(ctx);
++    for (ggml_tensor * t : outputs) {
++        ggml_set_output(t);
++        ggml_build_forward_expand(gf, t);
++    }
++    for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
++        ggml_tensor * node = ggml_graph_node(gf, i);
++        if (!ggml_backend_supports_op(backend, node)) {
++            refused = ggml_op_name(node->op);
++            return false;
++        }
++    }
++    ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
++    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc, gf));
++    GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
++    results.clear();
++    for (ggml_tensor * t : outputs) {
++        results.push_back(get_f32(t));
++    }
++    ggml_gallocr_free(galloc);
++    return true;
++}
++
++static ggml_context * new_graph_ctx() {
++    ggml_init_params ip = { ggml_tensor_overhead() * 256 + ggml_graph_overhead(), nullptr, true };
++    return ggml_init(ip);
++}
++
++// values in the columns of negative ids that are not exactly zero
++static int64_t count_nonzero_negative_ids(const npy & ids, const std::vector<float> & y, int64_t * n_neg) {
++    const int32_t * id = (const int32_t *) ids.data.data();
++    const int64_t   n  = (int64_t) y.size() / ids.nelements();
++    int64_t n_nonzero = 0;
++    for (int64_t i = 0; i < ids.nelements(); i++) {
++        if (id[i] < 0) {
++            (*n_neg)++;
++            for (int64_t r = 0; r < n; r++) {
++                n_nonzero += y[i * n + r] != 0.0f;
++            }
++        }
++    }
++    return n_nonzero;
++}
++
++static double max_of(const std::vector<double> & v) {
++    return *std::max_element(v.begin(), v.end());
++}
++
++static std::vector<double> errors(const std::vector<std::vector<float>> & y, const std::vector<std::vector<double>> & ref) {
++    GGML_ASSERT(y.size() == ref.size());
++    std::vector<double> e;
++    for (size_t i = 0; i < y.size(); i++) {
++        e.push_back(rel_err(y[i], ref[i]));
++    }
++    return e;
++}
++
++static std::vector<double> errors(const std::vector<std::vector<float>> & y, const std::vector<std::vector<float>> & ref) {
++    std::vector<std::vector<double>> ref64;
++    for (const auto & r : ref) {
++        ref64.push_back(std::vector<double>(r.begin(), r.end()));
++    }
++    return errors(y, ref64);
++}
++
++struct outcome {
++    bool   ok        = true;
++    double worst_ref = 0.0; // CPU against the reference
++    double worst_dev = 0.0; // the other backend against the reference
++};
++
++// ---------------------------------------------------------------------------------------------- rot
++
++enum { R_IN, R_OUT, R_ID_IN, R_ID_OUT, R_TRIP, N_ROT };
++
++static bool run_rot(ggml_backend_t backend, const std::string & base, int32_t paley, std::vector<std::vector<float>> & y, std::string & refused) {
++    const npy x = npy_load(base + "x.npy");
++    const npy signs = npy_load(base + "signs.npy");
++
++    inputs in(backend);
++    ggml_tensor * t_x        = in.add(x);
++    ggml_tensor * t_signs    = in.add(signs);
++    ggml_tensor * t_ids      = in.add(npy_load(base + "ids.npy"));
++    ggml_tensor * t_id_signs = in.add(npy_load(base + "id_signs.npy"));
++    ggml_tensor * t_id_x     = in.add(npy_load(base + "id_x.npy"));
++    const std::vector<float> ones(signs.nelements(), 1.0f);
++    ggml_tensor * t_ones     = in.add(GGML_TYPE_F32, { signs.nelements() }, ones.data());
++    in.alloc();
++
++    ggml_context * ctx = new_graph_ctx();
++    std::vector<ggml_tensor *> out(N_ROT);
++    out[R_IN]     = ggml_lamq_rot(ctx, t_x, t_signs, nullptr, GGML_LAMQ_ROT_IN, paley);
++    out[R_OUT]    = ggml_lamq_rot(ctx, t_x, t_signs, nullptr, GGML_LAMQ_ROT_OUT, paley);
++    out[R_ID_IN]  = ggml_lamq_rot(ctx, t_id_x, t_id_signs, t_ids, GGML_LAMQ_ROT_IN, paley);
++    out[R_ID_OUT] = ggml_lamq_rot(ctx, t_id_x, t_id_signs, t_ids, GGML_LAMQ_ROT_OUT, paley);
++    // with unit signs, OUT undoes IN
++    out[R_TRIP]   = ggml_lamq_rot(ctx, ggml_lamq_rot(ctx, t_x, t_ones, nullptr, GGML_LAMQ_ROT_IN, paley), t_ones, nullptr, GGML_LAMQ_ROT_OUT, paley);
++
++    const bool res = compute(backend, ctx, out, y, refused);
++    ggml_free(ctx);
++    return res;
++}
++
++static outcome test_rot(ggml_backend_t cpu, ggml_backend_t dev, const std::string & dev_name, const std::string & dir, const std::string & name, int32_t paley) {
++    const std::string base = dir + "/" + name + ".";
++    const npy x   = npy_load(base + "x.npy");
++    const npy ids = npy_load(base + "ids.npy");
++    GGML_ASSERT(x.descr == "<f4");
++    const float * xd = (const float *) x.data.data();
++
++    const std::vector<std::vector<double>> ref = {
++        to_f64(npy_load(base + "y_in.npy")), to_f64(npy_load(base + "y_out.npy")),
++        to_f64(npy_load(base + "id_y_in.npy")), to_f64(npy_load(base + "id_y_out.npy")),
++        std::vector<double>(xd, xd + x.nelements()),
++    };
++
++    outcome res;
++    std::vector<std::vector<float>> y_cpu;
++    std::string refused;
++    GGML_ASSERT(run_rot(cpu, base, paley, y_cpu, refused));
++
++    const std::vector<double> e = errors(y_cpu, ref);
++    int64_t n_neg     = 0;
++    int64_t n_nonzero = count_nonzero_negative_ids(ids, y_cpu[R_ID_IN], &n_neg) + count_nonzero_negative_ids(ids, y_cpu[R_ID_OUT], &n_neg);
++    res.worst_ref = max_of(e);
++    res.ok = res.worst_ref <= 1e-5;
++
++    printf("rot %-15s | CPU vs ref: in %.2e out %.2e, ids in %.2e out %.2e, out(in(x)) %.2e", name.c_str(), e[R_IN], e[R_OUT], e[R_ID_IN], e[R_ID_OUT], e[R_TRIP]);
++    if (dev) {
++        std::vector<std::vector<float>> y_dev;
++        if (run_rot(dev, base, paley, y_dev, refused)) {
++            res.worst_dev = max_of(errors(y_dev, ref));
++            n_nonzero += count_nonzero_negative_ids(ids, y_dev[R_ID_IN], &n_neg) + count_nonzero_negative_ids(ids, y_dev[R_ID_OUT], &n_neg);
++            printf(" | %s vs ref %.2e, vs CPU %.2e", dev_name.c_str(), res.worst_dev, max_of(errors(y_dev, y_cpu)));
++            // a Paley rotation that the backend takes is fine as long as it is right
++            res.ok = res.ok && res.worst_dev <= 1e-4;
++        } else if (paley > 1 && refused == "LAMQ_ROT") {
++            printf(" | %s: CPU only (Paley)", dev_name.c_str());
++        } else {
++            printf(" | %s: %s not supported", dev_name.c_str(), refused.c_str());
++            res.ok = false;
++        }
++    }
++    res.ok = res.ok && n_neg > 0 && n_nonzero == 0;
++    printf(" | id -1 nonzero %" PRId64 " | %s\n", n_nonzero, res.ok ? "OK" : "FAIL");
++    return res;
++}
++
++// ---------------------------------------------------------------------------------------------- lin
++
++static const void * raw(const npy & a) {
++    return a.data.data();
++}
++
++// full: every factor. plain: input signs only. split: as full, with the rows in two parts.
++// views: the bare mat-vec with f32 scales and every input a view at a non-zero offset.
++enum { L_FULL, L_PLAIN, L_SPLIT, L_VIEWS, N_LIN };
++
++static bool run_lin(ggml_backend_t backend, const std::string & base, ggml_lamq_format fmt, int64_t m, int64_t n,
++        std::vector<std::vector<float>> & y, std::string & refused, int * misaligned_refused) {
++    const npy codes  = npy_load(base + "codes.npy");
++    const npy scales = npy_load(base + "scales.npy");
++    const npy table  = npy_load(base + "table.npy");
++    const npy x      = npy_load(base + "x.npy");
++    GGML_ASSERT(scales.descr == "<f2" && codes.shape[0] == m && x.shape[1] == n);
++
++    const ggml_type code_type = npy_type(codes);
++    const int64_t   row_ne    = codes.shape[1];
++    const size_t    row_nb    = row_ne * ggml_type_size(code_type);
++    GGML_ASSERT(row_nb == ggml_lamq_row_size(fmt, n));
++
++    std::vector<float> scales_f32(m);
++    for (int64_t i = 0; i < m; i++) {
++        scales_f32[i] = ggml_fp16_to_fp32(((const ggml_fp16_t *) raw(scales))[i]);
++    }
++
++    inputs in(backend);
++    ggml_tensor * t_codes  = in.add(codes);
++    ggml_tensor * t_scales = in.add(scales);
++    ggml_tensor * t_table  = in.add(table);
++    ggml_tensor * t_x      = in.add(x);
++    ggml_tensor * t_s_in   = in.add(npy_load(base + "s_in.npy"));
++    ggml_tensor * t_s_out  = in.add(npy_load(base + "s_out.npy"));
++    ggml_tensor * t_row    = in.add(npy_load(base + "row_scale.npy"));
++    ggml_tensor * t_lora_a = in.add(npy_load(base + "lora_a.npy"));
++    ggml_tensor * t_lora_b = in.add(npy_load(base + "lora_b.npy"));
++
++    // the rows in two parts: views of the codes and the scales
++    const int64_t m0 = m / 2;
++    ggml_tensor * t_codes0  = ggml_view_2d(in.ctx, t_codes, row_ne, m0, t_codes->nb[1], 0);
++    ggml_tensor * t_codes1  = ggml_view_2d(in.ctx, t_codes, row_ne, m - m0, t_codes->nb[1], m0 * t_codes->nb[1]);
++    ggml_tensor * t_scales0 = ggml_view_1d(in.ctx, t_scales, m0, 0);
++    ggml_tensor * t_scales1 = ggml_view_1d(in.ctx, t_scales, m - m0, m0 * t_scales->nb[0]);
++
++    // every input of the mat-vec at a non-zero offset: 3 words, 3 floats, 5 scales, 1 table value
++    ggml_tensor * v_codes  = in.add_view(code_type, { row_ne, m }, raw(codes), 12);
++    ggml_tensor * v_x      = in.add_view(GGML_TYPE_F32, { n, x.shape[0] }, raw(x), 12);
++    ggml_tensor * v_scales = in.add_view(GGML_TYPE_F32, { m }, scales_f32.data(), 20);
++    ggml_tensor * v_table  = in.add_view(npy_type(table), { fmt.g, (int64_t) 1 << fmt.log2_K }, raw(table), ggml_type_size(npy_type(table)));
++    // byte codes that do not start on a 32-bit word
++    ggml_tensor * v_codes_odd = code_type == GGML_TYPE_I8 ? in.add_view(code_type, { row_ne, m }, raw(codes), 2) : nullptr;
++    in.alloc();
++
++    llama_lamq_weight full;
++    full.parts     = { { fmt, t_codes, t_scales, t_table } };
++    full.signs_in  = t_s_in;
++    full.signs_out = t_s_out;
++    full.row_scale = t_row;
++    full.lora_a    = t_lora_a;
++    full.lora_b    = t_lora_b;
++
++    llama_lamq_weight plain;
++    plain.parts    = full.parts;
++    plain.signs_in = t_s_in;
++
++    llama_lamq_weight split = full;
++    split.parts = { { fmt, t_codes0, t_scales0, t_table }, { fmt, t_codes1, t_scales1, t_table } };
++
++    ggml_context * ctx = new_graph_ctx();
++    std::vector<ggml_tensor *> out(N_LIN);
++    out[L_FULL]  = llama_lamq_build_mm(ctx, full, t_x);
++    out[L_PLAIN] = llama_lamq_build_mm(ctx, plain, t_x);
++    out[L_SPLIT] = llama_lamq_build_mm(ctx, split, t_x);
++    out[L_VIEWS] = ggml_lamq_mul_mat(ctx, v_codes, v_x, v_scales, v_table, nullptr, fmt);
++
++    if (v_codes_odd) {
++        // the CPU computes it (compared below, in place of the aligned views); a backend that reads the
++        // codes as words has to refuse it
++        ggml_tensor * odd = ggml_lamq_mul_mat(ctx, v_codes_odd, v_x, v_scales, v_table, nullptr, fmt);
++        if (ggml_backend_supports_op(backend, odd)) {
++            *misaligned_refused = 0;
++            if (std::string(ggml_backend_name(backend)) == "CPU") {
++                out[L_VIEWS] = odd;
++            }
++        } else {
++            *misaligned_refused = 1;
++        }
++    }
++
++    const bool res = compute(backend, ctx, out, y, refused);
++    ggml_free(ctx);
++    return res;
++}
++
++static outcome test_lin(ggml_backend_t cpu, ggml_backend_t dev, const std::string & dev_name, const std::string & dir, const std::string & name,
++        ggml_lamq_format fmt, int64_t m, int64_t n) {
++    const std::string base = dir + "/" + name + ".";
++    const std::vector<double> y_full = to_f64(npy_load(base + "y.npy"));
++    const std::vector<std::vector<double>> ref = { y_full, to_f64(npy_load(base + "y_plain.npy")), y_full, to_f64(npy_load(base + "y_q.npy")) };
++
++    outcome res;
++    std::vector<std::vector<float>> y_cpu;
++    std::string refused;
++    int misaligned_refused = -1; // -1: the case has no byte codes
++    GGML_ASSERT(run_lin(cpu, base, fmt, m, n, y_cpu, refused, &misaligned_refused));
++
++    const std::vector<double> e = errors(y_cpu, ref);
++    res.worst_ref = max_of(e);
++    res.ok = res.worst_ref <= 1e-4;
++    printf("lin %-15s | CPU vs ref: full %.2e, input signs only %.2e, two row parts %.2e, mat-vec on views %.2e", name.c_str(), e[L_FULL], e[L_PLAIN], e[L_SPLIT], e[L_VIEWS]);
++    if (dev) {
++        std::vector<std::vector<float>> y_dev;
++        if (run_lin(dev, base, fmt, m, n, y_dev, refused, &misaligned_refused)) {
++            const std::vector<double> d = errors(y_dev, ref);
++            res.worst_dev = max_of(d);
++            res.ok = res.ok && res.worst_dev <= 1e-4;
++            printf(" | %s vs ref: full %.2e, input signs only %.2e, two row parts %.2e, mat-vec on views %.2e; vs CPU %.2e",
++                dev_name.c_str(), d[L_FULL], d[L_PLAIN], d[L_SPLIT], d[L_VIEWS], max_of(errors(y_dev, y_cpu)));
++        } else {
++            printf(" | %s: %s not supported", dev_name.c_str(), refused.c_str());
++            res.ok = false;
++        }
++        if (misaligned_refused >= 0) {
++            printf(" | byte codes off a word: %s", misaligned_refused ? "refused" : "taken");
++            res.ok = res.ok && misaligned_refused == 1;
++        }
++    }
++    printf(" | %s\n", res.ok ? "OK" : "FAIL");
++    return res;
++}
++
++// ---------------------------------------------------------------------------------------------- exp
++
++static bool run_exp(ggml_backend_t backend, const std::string & base, const ggml_lamq_format fmt[2], int64_t n_expert,
++        std::vector<std::vector<float>> & y, std::string & refused) {
++    inputs in(backend);
++
++    llama_lamq_weight shared; // input signs of the layer side, output signs per expert
++    llama_lamq_weight each;   // both per expert
++    for (int i = 0; i < 2; i++) {
++        const std::string p = base + "p" + std::to_string(i) + "_";
++        const npy map = npy_load(p + "map.npy");
++        GGML_ASSERT(map.nelements() == n_expert);
++
++        llama_lamq_part part;
++        part.fmt       = fmt[i];
++        part.codes     = in.add(npy_load(p + "codes.npy"));
++        part.scales    = in.add(npy_load(p + "scales.npy"));
++        part.table     = in.add(npy_load(p + "table.npy"));
++        part.signs_out = in.add(npy_load(p + "s_out.npy"));
++        part.slot_map  = in.add(GGML_TYPE_I32, { 1, n_expert }, raw(map));
++        shared.parts.push_back(part);
++        part.signs_in  = in.add(npy_load(p + "s_in.npy"));
++        each.parts.push_back(part);
++    }
++    shared.signs_in = in.add(npy_load(base + "s_in.npy"));
++    ggml_tensor * t_ids = in.add(npy_load(base + "ids.npy"));
++    ggml_tensor * t_x   = in.add(npy_load(base + "x.npy"));
++    in.alloc();
++
++    ggml_context * ctx = new_graph_ctx();
++    const std::vector<ggml_tensor *> out = {
++        llama_lamq_build_mm_id(ctx, shared, t_x, t_ids),
++        llama_lamq_build_mm_id(ctx, each, t_x, t_ids),
++    };
++    const bool res = compute(backend, ctx, out, y, refused);
++    ggml_free(ctx);
++    return res;
++}
++
++static outcome test_exp(ggml_backend_t cpu, ggml_backend_t dev, const std::string & dev_name, const std::string & dir, const std::string & name,
++        const ggml_lamq_format fmt[2], int64_t n_expert) {
++    const std::string base = dir + "/" + name + ".";
++    const std::vector<std::vector<double>> ref = { to_f64(npy_load(base + "y_shared.npy")), to_f64(npy_load(base + "y_each.npy")) };
++
++    outcome res;
++    std::vector<std::vector<float>> y_cpu;
++    std::string refused;
++    GGML_ASSERT(run_exp(cpu, base, fmt, n_expert, y_cpu, refused));
++
++    const std::vector<double> e = errors(y_cpu, ref);
++    res.worst_ref = max_of(e);
++    res.ok = res.worst_ref <= 1e-4;
++    printf("exp %-15s | CPU vs ref: shared input signs %.2e, signs per expert %.2e", name.c_str(), e[0], e[1]);
++    if (dev) {
++        std::vector<std::vector<float>> y_dev;
++        if (run_exp(dev, base, fmt, n_expert, y_dev, refused)) {
++            const std::vector<double> d = errors(y_dev, ref);
++            res.worst_dev = max_of(d);
++            res.ok = res.ok && res.worst_dev <= 1e-4;
++            printf(" | %s vs ref: shared input signs %.2e, signs per expert %.2e; vs CPU %.2e", dev_name.c_str(), d[0], d[1], max_of(errors(y_dev, y_cpu)));
++        } else {
++            printf(" | %s: %s not supported", dev_name.c_str(), refused.c_str());
++            res.ok = false;
++        }
++    }
++    printf(" | %s\n", res.ok ? "OK" : "FAIL");
++    return res;
++}
++
++int main(int argc, char ** argv) {
++    if (argc < 2) {
++        fprintf(stderr, "usage: %s <golden dir> [backend name]\n", argv[0]);
++        return 1;
++    }
++    ggml_backend_load_all();
++
++    const std::string dir      = argv[1];
++    const std::string dev_name = argc > 2 ? argv[2] : "CPU";
++
++    ggml_backend_t cpu = init_backend("CPU");
++    ggml_backend_t dev = dev_name == "CPU" ? nullptr : init_backend(dev_name);
++
++    std::ifstream manifest(dir + "/manifest.txt");
++    if (!manifest) {
++        fprintf(stderr, "cannot open %s/manifest.txt\n", dir.c_str());
++        return 1;
++    }
++
++    std::map<std::string, int>    n_cases, n_fail;
++    std::map<std::string, double> worst_ref, worst_dev;
++
++    std::string line;
++    while (std::getline(manifest, line)) {
++        std::stringstream ls(line);
++        std::string type, name;
++        ls >> type >> name;
++
++        outcome res;
++        if (type == "rot") {
++            int64_t n, block;
++            int32_t paley;
++            ls >> n >> block >> paley;
++            GGML_ASSERT(ls && ggml_lamq_rot_paley(block) == paley);
++            if (paley > 1) {
++                type = "rot-paley";
++            }
++            res = test_rot(cpu, dev, dev_name, dir, name, paley);
++        } else if (type == "lin") {
++            int kind, k, g, log2_K;
++            int64_t m, n;
++            ls >> kind >> k >> g >> log2_K >> m >> n;
++            GGML_ASSERT(ls);
++            res = test_lin(cpu, dev, dev_name, dir, name, { (ggml_lamq_kind) kind, k, g, log2_K }, m, n);
++        } else if (type == "exp") {
++            int64_t m, n, n_expert;
++            ggml_lamq_format fmt[2];
++            ls >> m >> n >> n_expert;
++            for (ggml_lamq_format & f : fmt) {
++                int kind;
++                ls >> kind >> f.k >> f.g >> f.log2_K;
++                f.kind = (ggml_lamq_kind) kind;
++            }
++            GGML_ASSERT(ls);
++            res = test_exp(cpu, dev, dev_name, dir, name, fmt, n_expert);
++        } else {
++            fprintf(stderr, "unknown case type '%s'\n", type.c_str());
++            return 1;
++        }
++
++        n_cases[type]++;
++        n_fail[type] += !res.ok;
++        worst_ref[type] = std::max(worst_ref[type], res.worst_ref);
++        worst_dev[type] = std::max(worst_dev[type], res.worst_dev);
++    }
++
++    int total = 0;
++    int failed = 0;
++    for (const auto & it : n_cases) {
++        printf("%s: %d cases, %d failed, worst CPU vs ref %.2e", it.first.c_str(), it.second, n_fail[it.first], worst_ref[it.first]);
++        if (dev) {
++            printf(", worst %s vs ref %.2e", dev_name.c_str(), worst_dev[it.first]);
++        }
++        printf("\n");
++        total  += it.second;
++        failed += n_fail[it.first];
++    }
++
++    if (dev) {
++        ggml_backend_free(dev);
++    }
++    ggml_backend_free(cpu);
++    return total > 0 && failed == 0 ? 0 : 1;
++}

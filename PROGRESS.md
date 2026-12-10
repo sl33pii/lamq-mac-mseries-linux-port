@@ -79,7 +79,7 @@ Gates, disk and RAM use for each milestone are in PLAN.md. Effort is in working 
 | 0 | Workspace, baseline, references | 0.5 | PASS | `lamq-vulkan` @ 0bc838c (no llama.cpp change); files in `port/tools`, `port/tests` | PASS (2026-12-10, round 1): gate re-run passes, both gate deviations accepted | Reviewed together with M1. Gate log `logs/m0_gate.log` |
 | 1 | Packed mat-vec, CPU | 1.5 | PASS-with-notes | `lamq-vulkan` d2342bb | PASS-with-notes (2026-12-10, round 1): gate re-run reproduces every number; no blocking issue; notes in "Review M0+M1" | Gate log `logs/m1_gate.log` |
 | 2 | Packed mat-vec, Vulkan | 2 | PASS-with-notes | `lamq-vulkan` ad7fe8d; port dir `main` 612172b | PASS-with-notes (2026-12-10, round 1): gate re-run reproduces every number; non-zero offsets and all 12 shader variants checked separately; no blocking issue; notes in "Review M2" | Gate log `logs/m2_gate.log`; M1 re-run `logs/m2_gate_m1_rerun.log` |
-| 3 | Rotations, adapters, graph hooks | 1.5 | TODO | | | |
+| 3 | Rotations, adapters, graph hooks | 1.5 | REVIEW | `lamq-vulkan` 96b3a53; port dir `main` (the commit that adds `tests/gate_m3.sh`) | | Gate log `logs/m3_gate.log`; re-runs `logs/m3_gate_m1_rerun.log`, `logs/m3_gate_m2_rerun.log` |
 | 4 | Inkling synthetic pack end to end | 3 | TODO | | | |
 | 5 | Qwen4 synthetic whole pack | 4 | TODO | | | Likely to overrun; tests the stock qwen4exp ops on Vulkan |
 | 6 | Expert store, synthetic split | 3 | TODO | | | Likely to overrun |
@@ -144,6 +144,21 @@ Gates, disk and RAM use for each milestone are in PLAN.md. Effort is in working 
 - **Build.** `tools/build.sh <jobs> [targets]` runs the build under `CPUQuota` = jobs × 100% and `MemoryMax=5G`, logs the hottest Tp0* sensor to `logs/temps.log` every 10 s and throttles to one core above 95 °C. The M2 build (all shaders regenerated, `ggml-vulkan.cpp`, `-j 3`) peaked at 82.8 °C. The gates peaked near 63 °C.
 - **Not tested:** tensors at a non-zero offset inside a descriptor (the `*_offset` push constants are always 0 in the test); a device with a subgroup size other than 32.
 
+**M3**
+- **Result:** gate passes (`logs/m3_gate.log`). Rotations for n = 256–8192: CPU and Vulkan0 both within 1.9e-07 of the reference (limits 1e-5 and 1e-4); the forward and inverse results equal `fwht_pow2_np`·signs bit for bit, the figure is the `out(in(x))` round trip. Paley widths 384, 1152, 2304, 3072 on the CPU: worst 4.2e-07 (limit 1e-5), round trip included. Whole linear (512, 2048) on Vulkan0 against the effective weight: rtr3 1.09e-06, lm6 7.28e-07 (limit 1e-4), every op of the graph on the Vulkan backend.
+- **`GGML_OP_LAMQ_ROT`** (`ggml.h`, `ggml_lamq_rot`): `x [n, ...]`, `signs [block]` or `[block, n_slots]` (f32, f16 or i8), optional `ids`, direction IN or OUT, and the Paley order. The block is `signs->ne[0]` and has to divide n, so a whole-vector rotation and the block-16 one of `nvfp4r` are the same op. A negative id gives a zero column, as in the mat-vec. `ggml_lamq_rot_paley(n)` returns the order LAMQ's `hadamard_factors_np` picks (1, 12 or 72 for the pack widths).
+- **Vulkan: own shader, `fwht.comp` not reused.** `lamq_rot.comp` holds one column in shared memory (8,192 floats = the device's whole 32 KB) and runs the butterfly stages with a barrier between them, one workgroup of 256 per column. `fwht.comp` has no signs and no ids and needs one pipeline per width; the plan allowed either. Three pipelines (signs f32, f16, i8). Limits (`ggml_vk_lamq_rot_supported`): Sylvester only, n ≤ 8,192 and even, block a power of two. Paley rotations stay on the CPU, as planned.
+- **Side table and hooks** (`src/llama-lamq.{h,cpp}`, `llama_model::lamq`): `llama_lamq_weight` = parts (codes, scales, table, format; optional own input signs), input signs, output signs, row scale, adapter A/B. `build_lora_mm` and `build_lora_mm_id` look the weight tensor up and call `llama_lamq_build_mm` / `llama_lamq_build_mm_id`. Order as in LAMQ's `PackedQwen4Linear`: rotate in, mat-vec, rotate out, row scale, then add B(A x) on the unrotated input. `lamq_ref.py` checks that order against LAMQ's own class before it writes the vectors.
+  - Dense: the parts are consecutive row ranges and are concatenated (head buckets, row groups).
+  - Experts: one part per format. A part can carry a slot map (`i32 [1, n_expert]`, −1 = not in this part), looked up with `ggml_get_rows`; the parts' results are added, since the mat-vec and the rotation give zeros for −1. Input and output signs can be per slot. The same map can serve as `hot_slot` in M6.
+  - Nothing fills the table yet: the loader is M4. The gate calls the two build functions directly; the three-line hooks in `llama-graph.cpp` are compiled but first run in M4.
+  - With a LAMQ weight, `build_lora_mm_id` ignores the stock MoE cache arguments (`slots`, `cached`) and user LoRA adapters on experts. M6 has to keep the stock MoE cache off for LAMQ models or bind it there.
+- **Review M2 note 1:** `ggml_vk_lamq_mul_mat_supported` now refuses byte codes whose offset is not a multiple of 4, so they run on the CPU instead of hitting the assert. The gate checks it (lm6 view 2 bytes in: Vulkan refuses, the CPU result is right). The same rule covers i8 signs of the rotation.
+- **Review M2 note 2:** the lin cases run a mat-vec with f32 scales where codes, x, scales and table are all views at non-zero offsets (rtr with an f16 table, lm with an f32 table). It is in `test-lamq-rot`, so the M1 and M2 gates and their 31 cases are unchanged.
+- **Tests:** new binary `test-lamq-rot` (links `llama`, for the build functions); the npy helpers moved from `test-lamq-ops.cpp` to `tests/lamq-test.h`, otherwise that test is unchanged. `lamq_ref.py golden-m3` writes 15 cases (10 MB, deleted by the gate). Beyond the gate: block-16 rotations, rotations with ids, a linear with only input signs, a linear with its rows in two parts, and a MoE side of two slabs (ht2 and rtr3, 6 experts) with shared or per-expert signs: Vulkan0 within 4.3e-07.
+- **Not done / not tested:** rotation speed is not measured (M9); the shader is the simple form. x of a rotation wider than 8,192 falls back to the CPU. A device with less than 32 KB of shared memory gets a smaller limit. The first run of `tools/build.sh` failed once in CMake's configure step ("vulkan-shaders is not an existing non-empty directory") and passed unchanged on the second run; cause unknown.
+- **Build:** full rebuild at `-j 2` peaked at 86.5 °C; the gates stayed under 70 °C. /home has 62 GB free.
+
 **Review M0+M1** (reviewer, 2026-12-10, round 1). Verdict: **M0 PASS, M1 PASS-with-notes.**
 
 Blocking issues: none.
@@ -194,6 +209,8 @@ Smaller remarks: only subgroup size 32 can be tried on this machine, and the pip
 
 ## Log (newest first)
 
+- 2026-12-10: Executor finished M3, gate passes (`logs/m3_gate.log`): rotations n = 256–8192 within 1.9e-07 on CPU and Vulkan0, Paley widths on the CPU within 4.2e-07, whole linear (512, 2048) on Vulkan0 within 1.09e-06 (rtr3) and 7.28e-07 (lm6) of the effective weight. `gate_m1.sh` and `gate_m2.sh` re-run and pass (31/31 each, worst 3.56e-07 and 3.76e-07, rtr2 58.2 G weights/s). llama.cpp `lamq-vulkan` at 96b3a53. Review M2 notes 1 and 2 folded in. /home has 62 GB free; peak 86.5 °C during the build.
+
 - 2026-12-10: Added CLAUDE.md, README.md, `tools/export_patches.sh` and `patches/` (the llama.cpp commits as patches on 0bc838c). Created the private GitHub repo sl33pii/lamq-mac-mseries-linux-port and pushed `main`.
 
 - 2026-12-10: Reviewer finished M2, round 1: **PASS-with-notes**, no blocking issues. `gate_m2.sh` and `gate_m1.sh` re-run with the existing binaries and pass with the executor's numbers (31/31 on Vulkan0, worst 3.76e-07 against the CPU op; rtr2 59.3 G weights/s). A negative check confirmed the Vulkan-vs-CPU comparison is live at 1e-4. A scratch test with every input at a non-zero offset passed for all 12 shader variants (worst 2.1e-07). Hard rules hold; 62 GB free; peak 64.7 °C. Five notes under "Review M2"; the one that matters for M4–M6 is that byte codes must sit on 4-byte boundaries. Next: executor on M3.
@@ -212,6 +229,6 @@ Smaller remarks: only subgroup size 32 can be tried on this machine, and the pip
 
 ## Next step
 
-**Executor takes M3** (rotations, adapters, graph hooks; PLAN.md §M3), on llama.cpp `lamq-vulkan` from ad7fe8d. M2 passed review with notes, and it is the first working kernel, so tell the user. Notes 1 and 2 of "Review M2" are cheap to fold into M3: refuse (or avoid) byte codes off a 4-byte boundary, and add one test case with f32 scales and view inputs. Builds follow the hard rule: `tools/build.sh 2` for a full build.
+**Reviewer checks M3** (rotations, adapters, graph hooks; PLAN.md §M3): llama.cpp `lamq-vulkan` ad7fe8d..96b3a53, gate `tests/gate_m3.sh`, notes under "M3" above. After a pass, the executor takes M4 (Inkling synthetic pack end to end), which adds the loader that fills `llama_model::lamq`.
 
 Before M7 (18.56 GB download), check `df -h /home`. Free space is 62 GB now, which leaves about 43 GB afterwards, above the 25 GB floor.
