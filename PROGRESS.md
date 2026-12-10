@@ -86,7 +86,7 @@ Gates, disk and RAM use for each milestone are in PLAN.md. Effort is in working 
 | 2 | Packed mat-vec, Vulkan | 2 | PASS-with-notes | `lamq-vulkan` ad7fe8d; port dir `main` 612172b | PASS-with-notes (2026-12-10, round 1): gate re-run reproduces every number; non-zero offsets and all 12 shader variants checked separately; no blocking issue; notes in "Review M2" | Gate log `logs/m2_gate.log`; M1 re-run `logs/m2_gate_m1_rerun.log` |
 | 3 | Rotations, adapters, graph hooks | 1.5 | PASS-with-notes | `lamq-vulkan` 96b3a53; port dir `main` ce02b98 | PASS-with-notes (2026-12-10, round 1): all three gates re-run and reproduce every number; a negative check shows the Vulkan rotation is live; stock model output identical to the baseline build; no blocking issue; notes in "Review M3" (note 1 has to be fixed at the start of M4) | Gate log `logs/m3_gate.log`; re-runs `logs/m3_gate_m1_rerun.log`, `logs/m3_gate_m2_rerun.log` |
 | 4 | Inkling synthetic pack end to end | 3 | PASS-with-notes | `lamq-vulkan` c5fd8fd (e641992 plus the round-2 fix); port dir `main` 3ae7f36, 0166e7f | PASS-with-notes (2026-12-10, round 2). Round 1 blocked on one issue (stock models loaded without a file); fixed in c5fd8fd and confirmed: `tests/stock_smoke.sh` and `tests/gate_m4.sh` (66 checks) pass. Notes in "Review M4" | Gate log `logs/m4_gate.log`; re-runs `logs/m4_gate_m{1,2,3}_rerun.log`; stock check `tests/stock_smoke.sh` |
-| 5 | Qwen4 synthetic whole pack | 4 | TODO | | | Likely to overrun; tests the stock qwen4exp ops on Vulkan |
+| 5 | Qwen4 synthetic whole pack | 4 | IN PROGRESS | `lamq-vulkan` WIP commit (see "M5 work in progress") | | Likely to overrun; tests the stock qwen4exp ops on Vulkan |
 | 6 | Expert store, synthetic split | 3 | TODO | | | Likely to overrun |
 | 7 | Real Qwen4 pack: download, index, tensor checks | 2 | TODO | | | 18.56 GB download, not 14; check disk first |
 | 8 | Real Qwen4 on GPU vs reference | 3 | TODO | | | Pause and tell the user |
@@ -201,6 +201,30 @@ Gates, disk and RAM use for each milestone are in PLAN.md. Effort is in working 
 - **Note 1:** check (2) of `tests/gate_m4.sh` also requires max relative difference < 1e-3 (Vulkan against the CPU): 6.80e-04, 6.80e-04, 8.57e-04. The gate now has 66 checks.
 - **Note 3:** `tests/stock_smoke.sh` is new: it fails if a source is newer than the test binaries, then runs `test-llama-archs -a '^llama$' -b CPU`, `test-quantize-target`, `test-kv-cache`, and compares 48 greedy tokens of the stock Gemma file with the unmodified build. All pass after a full `tools/build.sh 2` (`logs/m4_stock_smoke.log`). **Run it with the gates at the end of every milestone, after a full build.**
 - `gate_m4.sh` re-run: PASS, 66/66, numbers unchanged (`logs/m4_gate.log`). `gate_m1.sh` to `gate_m3.sh`: PASS.
+
+**M5 work in progress (checkpoint, 2026-12-10)**
+
+The executor was stopped mid-milestone for a handover. No gate has run yet; M5 stays IN PROGRESS. llama.cpp is a WIP commit; only the target `llama-lamq-logits` was rebuilt (`tools/build.sh 3 llama-lamq-logits`, builds clean), no full build, so the test binaries are stale.
+
+- **Done and working on the fixture** (`out/qwen4_mini/qwen4_whole`, tokens `(37·i + 11) mod 227`, `--indexer-top-k 16`; dev files in `out/m5_dev/`, not tracked):
+  - Converter `conversion/lamq.py:502` `LamqQwen4Model` (index `:767`, PLE `:713`, safetensors byte ranges `:91`). New index keys: `lamq.file_sizes`, `lamq.tensor.flags` (1 sign bits, 2 not loaded), `lamq.weight.col_perm`, `lamq.ple.*`, part kinds 3 dense, 4 nvfp4r, 5 mean, 6 zero (documented in `src/llama-lamq.h`). The old Inkling index needs converting again (file sizes are now required).
+  - Loader `src/llama-lamq.cpp`: `check_files` `:701` (sizes), `check_shapes` `:717` (dense, experts, embedding, PLE; runs at index load), `load_ple` `:1030`, `load_tensors` `:1134` (bfloat16 → F32, sign bits → I8, nvfp4r decoded to an F32 matrix `:1269`), PLE reader `llama_lamq_ple::lookup` `:313` (mmap index, `pread` rows), hash `llama_lamq_ple_hash` `:257` (signed for LAMQ, unsigned for stock).
+  - Graph: `col_perm` and dense parts in `llama_lamq_build_mm` / `_mm_id`; embedding rotated on the host when a bucket is 16-bit (`host_rot`); PLE input in `src/models/qwen4exp.cpp:1370`, `:1439`. Review M4 note 5 (null test) done in `src/llama-graph.cpp`.
+  - Dense twin `tools/dense_twin.py:93` `qwen4_dense_tensors` (LAMQ's own runtime classes applied to an identity matrix).
+- **Numbers so far** (one-off runs, 45 positions):
+  - dense twin CPU vs BF16 reference `out/qwen4_mini/whole_logits.npy`: KL 4.4e-06, top-1 44/45, max rel 5.7e-02 (BF16 floor);
+  - LAMQ CPU vs twin CPU: KL 9e-14, top-1 45/45, **max rel 6.3e-06**; LAMQ CPU vs reference: as the twin;
+  - LAMQ Vulkan vs LAMQ CPU: KL 1.1e-06, top-1 45/45, **max rel 4.3e-02**; the stock twin gives the same 4.3e-02. All of it is the last position (44): positions 0–43 are ≤ 2.2e-04 (LAMQ) and ≤ 3.6e-04 (twin). LAMQ Vulkan vs twin Vulkan: 3.4e-04. Not yet explained; probably a discrete choice (expert or QSA top-k) that flips in the stock graph;
+  - decode vs batch (23 + 22) on Vulkan: LAMQ 1.5e-04, twin 2.9e-04; on the CPU exactly 0;
+  - Vulkan graph splits 3 (LAMQ) against 4 (twin); packed tensors in a 0.62 MiB Vulkan0 buffer.
+- **Deviations so far:** (a) `src/models/qwen4exp.cpp:294`: stock loader sizes `ple_key` / `ple_value` by `ple_head_dim · ple_n_heads` instead of `n_embd` (equal in the released model, 128 vs 64 in the fixture; the twin needs it). (b) nvfp4r is decoded to F32 at load, not repacked to `GGML_TYPE_NVFP4`: the fixture has rows of 32 weights (NVFP4 blocks are 64), and the stock NVFP4 kernels' precision is unknown; the target pack has 2 such linears. (c) 16-bit buckets (bfloat16) load as F32. (d) the stock hash is left unsigned; only the LAMQ path is signed.
+- **Not started:** `tests/gate_m5.sh`; PLE checks (1) hash on 10,000 triples incl. 45-bit multipliers and (2) 256 rows vs `PLETableReader.lookup_rows` (needs a small test binary or tool mode that calls `llama_lamq_ple_hash` and `model.lamq.ple.lookup`, plus `lamq_ref.py` golden writers); the per-weight sweep tool (Vulkan vs CPU at 1e-4, dump mode so one model is in memory); negative controls (perturbed pack copies through `LLAMA_LAMQ_PACK_DIR`; sizes stay equal, so the size check does not interfere); row scales (`stage4_row_scale.*` is wired but the fixture has none: add two to a fixture copy and re-run reference and twin); widening `tests/stock_smoke.sh` to `qwen4exp`; full build, regression M1–M4 (M4 gate must still pass with the new index keys), patches, final PROGRESS update.
+- **Commands that worked:**
+  - `cd llama.cpp && $PY -m conversion.lamq ../out/qwen4_mini/qwen4_whole --outfile ../out/m5_dev/index.gguf --outtype f32 --indexer-top-k 16`
+  - `$PY tools/dense_twin.py out/qwen4_mini/qwen4_whole out/m5_dev/twin.gguf --indexer-top-k 16`
+  - `llama.cpp/build/bin/llama-lamq-logits -m out/m5_dev/index.gguf --tokens "$(cat out/m5_dev/tokens.txt)" -o x.npy --no-gpu|-ngl 99 [--decode-from 23]`, then `$PY tools/lamq_kl.py ref.npy x.npy`
+- **Pitfalls:** an input tensor that is not in the graph has no buffer and `ggml_backend_tensor_set` aborts (the bucket ids with `host_rot`); `ple_layer_ids` is 1-based in the config; the stock converter reorders the value heads of the linear-attention weights, so `in_proj_qkv` / `in_proj_z` carry a `row_perm` and `out_proj` a `col_perm`; merged weights (`_merge_shared_input`) are off in index mode; the real pack names its convolutions `convNd` (renamed in the converter, untested).
+- **Next 3 steps:** (1) find what differs at position 44 between Vulkan and CPU in the stock twin (dump router ids / QSA selection, try `--decode-from`, another prompt length) and decide how the gate treats it; do not loosen a limit silently. (2) Write the sweep tool and the PLE test, then `tests/gate_m5.sh` with the negative controls. (3) Full `tools/build.sh 2`, gates M1–M5 and `tests/stock_smoke.sh`, then the end-of-milestone procedure.
 
 **Review M0+M1** (reviewer, 2026-12-10, round 1). Verdict: **M0 PASS, M1 PASS-with-notes.**
 
@@ -332,6 +356,8 @@ Smaller remarks: the dense twin decodes with LAMQ's own `reference.py` classes a
 
 ## Log (newest first)
 
+- 2026-12-10: Executor checkpointed M5 for a handover (WIP commits, no gate run yet). The Qwen4 fixture runs through the index GGUF: LAMQ on the CPU is within 6.3e-06 of the dense twin, and the twin matches LAMQ's BF16 reference (KL 4.4e-06, top-1 44/45). Open: Vulkan and CPU differ by 4.3e-02 at the last position only, in the stock twin as well. Details and next steps under "M5 work in progress (checkpoint)".
+
 - 2026-12-10: Reviewer finished M4, round 2: **PASS-with-notes.** The fix in c5fd8fd is confirmed: `tests/stock_smoke.sh` passes (`test-llama-archs`, `test-quantize-target`, `test-kv-cache`, stock Gemma output equal to the unmodified build) and `tests/gate_m4.sh` passes with 66 checks, check (2) now also on max relative difference (6.80e-04 to 8.57e-04 under 1e-3). Hard rules hold; 62 GB free; peak 77.6 °C. Next: executor on M5, with the gate advice under "Next step".
 
 - 2026-12-10: Executor fixed the M4 round-1 block: a model without a file (`llama_model_init_from_user`) loads again (`src/llama-model.cpp:1622`, llama.cpp c5fd8fd). After a full build, `test-llama-archs -a '^llama$' -b CPU` (2/2), `test-quantize-target` and `test-kv-cache` pass, and the stock Gemma output still equals the baseline's; these are now `tests/stock_smoke.sh`. `gate_m4.sh` passes with 66 checks (check (2) now also limits the max relative difference: 6.8e-04 to 8.6e-04 against 1e-3); `gate_m1.sh` to `gate_m3.sh` pass. 62 GB free.
@@ -362,7 +388,7 @@ Smaller remarks: the dense twin decodes with LAMQ's own `reference.py` classes a
 
 ## Next step
 
-**Executor takes M5** (Qwen4 synthetic whole pack). It reuses `LamqIndex` and the loader; new are the safetensors byte ranges, per-expert signs from bit-packed tensors, adapters, row scales, `nvfp4r`, embedding buckets with `fp16` / `mean` / `zero`, and the PLE reader. Run `tests/stock_smoke.sh` next to the milestone gate after every change to `src/` or `ggml/`. Open loader notes from "Review M4" (note 3) are best handled while the loader is extended: file sizes in the index, shape checks at load, and the memory-fit pass before M7.
+**Executor continues M5** from the checkpoint ("M5 work in progress (checkpoint)" above; start with its "Next 3 steps"). M5 (Qwen4 synthetic whole pack) reuses `LamqIndex` and the loader; new are the safetensors byte ranges, per-expert signs from bit-packed tensors, adapters, row scales, `nvfp4r`, embedding buckets with `fp16` / `mean` / `zero`, and the PLE reader. Run `tests/stock_smoke.sh` next to the milestone gate after every change to `src/` or `ggml/`. Open loader notes from "Review M4" (note 3) are best handled while the loader is extended: file sizes in the index, shape checks at load, and the memory-fit pass before M7.
 
 **Gate advice for M5** (from the M4 negative check; the plan's checks stay, these are added):
 - **Gate the max relative logit difference, not only KL and top-1.** On a flat-logit fixture KL and top-1 passed 10 of 11 deliberately broken packs, on the CPU and on Vulkan.

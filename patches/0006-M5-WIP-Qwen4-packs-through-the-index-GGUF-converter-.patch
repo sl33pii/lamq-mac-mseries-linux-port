@@ -1,0 +1,2171 @@
+From be8b60ddcb28af128703af41cf314afd4374c556 Mon Sep 17 00:00:00 2001
+From: sl33pii <45739759+sl33pii@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:57:28 -0300
+Subject: [PATCH 6/6] M5 WIP: Qwen4 packs through the index GGUF (converter,
+ loader checks, PLE reader, dense parts)
+
+Work in progress. Only llama-lamq-logits was rebuilt and it builds; no full build, no gate run yet.
+---
+ conversion/lamq.py      | 486 +++++++++++++++++++--
+ src/llama-graph.cpp     |   7 +-
+ src/llama-lamq.cpp      | 903 +++++++++++++++++++++++++++++++++++++---
+ src/llama-lamq.h        | 117 +++++-
+ src/models/qwen4exp.cpp |  63 +--
+ 5 files changed, 1445 insertions(+), 131 deletions(-)
+
+diff --git a/conversion/lamq.py b/conversion/lamq.py
+index b5a7809..1bc173e 100644
+--- a/conversion/lamq.py
++++ b/conversion/lamq.py
+@@ -6,7 +6,8 @@ src/llama-lamq.h. The packed weights are not copied. By default the GGUF is writ
+ 
+     python -m conversion.lamq <pack dir> [--outfile index.gguf] [--outtype f32|f16|auto]
+ 
+-Supported: Inkling-2 packs ("inkling2-packed-v1"), whole packs without NVFP4 experts.
++Supported: Inkling-2 packs ("inkling2-packed-v1"), whole packs without NVFP4 experts, and whole Qwen4 packs
++("qwen4-packed-1").
+ """
+ from __future__ import annotations
+ 
+@@ -15,6 +16,7 @@ import json
+ import logging
+ import os
+ import re
++import struct
+ import sys
+ import zipfile
+ from pathlib import Path
+@@ -28,10 +30,13 @@ if TYPE_CHECKING:
+ 
+ from .base import gguf, logger
+ from .inkling2 import Inkling2LoopModel
++from .qwen4exp import Qwen4ExpTextModel
+ 
+ # format -> (kind, bits per weight, weights per table row, log2 of the table rows), as ggml_lamq_format
+-KIND_RTR, KIND_HT, KIND_LM = 0, 1, 2
++# kinds past KIND_LM are not ggml formats, the loader turns them into ordinary tensors (src/llama-lamq.h)
++KIND_RTR, KIND_HT, KIND_LM, KIND_DENSE, KIND_NVFP4R, KIND_MEAN, KIND_ZERO = 0, 1, 2, 3, 4, 5, 6
+ FORMATS = {
++    "dense": (KIND_DENSE, 0, 0, 0), "nvfp4r": (KIND_NVFP4R, 4, 1, 0), "mean": (KIND_MEAN, 0, 0, 0), "zero": (KIND_ZERO, 0, 0, 0),
+     "rtr1": (KIND_RTR, 1, 1, 12), "rtr2": (KIND_RTR, 2, 1, 12), "rtr3": (KIND_RTR, 3, 1, 12), "rtr4": (KIND_RTR, 4, 1, 12),
+     "ht2": (KIND_HT, 2, 4, 9), "ht3": (KIND_HT, 3, 2, 10),
+     "lm4": (KIND_LM, 4, 1, 4), "lm5": (KIND_LM, 5, 1, 5), "lm6": (KIND_LM, 6, 1, 6), "lm8": (KIND_LM, 8, 1, 8),
+@@ -43,9 +48,19 @@ GGML_TYPES = {
+     "<f4": gguf.GGMLQuantizationType.F32, "<f2": gguf.GGMLQuantizationType.F16,
+     "|i1": gguf.GGMLQuantizationType.I8, "|u1": gguf.GGMLQuantizationType.I8,
+     "<i4": gguf.GGMLQuantizationType.I32, "<u4": gguf.GGMLQuantizationType.I32,
++    "bf16": gguf.GGMLQuantizationType.BF16,
+ }
++GGML_TYPE_SIZES = {
++    gguf.GGMLQuantizationType.F32: 4, gguf.GGMLQuantizationType.F16: 2, gguf.GGMLQuantizationType.BF16: 2,
++    gguf.GGMLQuantizationType.I8: 1, gguf.GGMLQuantizationType.I32: 4,
++}
++SAFETENSORS_DTYPES = {"F32": "<f4", "F16": "<f2", "BF16": "bf16", "I8": "|i1", "U8": "|u1", "I32": "<i4", "U32": "<u4", "I64": "<i8"}
++
++WEIGHT_DENSE, WEIGHT_EXPERTS, WEIGHT_EMBD, WEIGHT_PLE = 0, 1, 2, 3
+ 
+-WEIGHT_DENSE, WEIGHT_EXPERTS, WEIGHT_EMBD = 0, 1, 2
++# lamq.tensor.flags
++FLAG_SIGN_BITS = 1  # the file holds one bit per element (bit i of byte i // 8, set: +1, clear: -1), the tensor is I8
++FLAG_NO_LOAD = 2    # read row by row at run time (the PLE table), never loaded into a buffer
+ 
+ 
+ def npz_members(path: Path) -> dict[str, tuple[int, str, tuple[int, ...]]]:
+@@ -73,6 +88,25 @@ def npz_members(path: Path) -> dict[str, tuple[int, str, tuple[int, ...]]]:
+     return members
+ 
+ 
++def safetensors_members(path: Path) -> dict[str, tuple[int, str, tuple[int, ...]]]:
++    """name -> (byte offset of the tensor data in the file, dtype string, shape) of a .safetensors file"""
++    size = path.stat().st_size
++    with open(path, "rb") as fp:
++        (n,) = struct.unpack("<Q", fp.read(8))
++        if n > 100_000_000 or 8 + n > size:
++            raise ValueError(f"{path.name}: invalid safetensors header length {n}")
++        header = json.loads(fp.read(n))
++    members = {}
++    for name, entry in header.items():
++        if name == "__metadata__":
++            continue
++        start, end = entry["data_offsets"]
++        if entry["dtype"] not in SAFETENSORS_DTYPES or start < 0 or 8 + n + end > size:
++            raise ValueError(f"{path.name}: {name} has dtype {entry['dtype']} or lies outside the file")
++        members[name] = (8 + n + start, SAFETENSORS_DTYPES[entry["dtype"]], tuple(int(d) for d in entry["shape"]))
++    return members
++
++
+ class LamqIndex:
+     """The lamq.* keys under construction."""
+ 
+@@ -81,45 +115,74 @@ class LamqIndex:
+         self.pack_format = pack_format
+         self.files: list[str] = []
+         self.inline: list[int] = []
+-        self.tensors: list[tuple[str, int, int, int, tuple[int, ...]]] = []  # name, file, offset, type, dims
++        self.tensors: list[tuple[str, int, int, int, tuple[int, ...], int]] = []  # name, file, offset, type, dims, flags
+         self.tensor_ids: dict[str, int] = {}
+         self.weights: list[dict] = []
+         self.npz: dict[str, dict] = {}
++        self.ple: dict[str, int] = {}
+ 
+     def members(self, fname: str) -> dict:
+         if fname not in self.npz:
+-            self.npz[fname] = npz_members(self.pack_dir / fname)
++            read = safetensors_members if fname.endswith(".safetensors") else npz_members
++            self.npz[fname] = read(self.pack_dir / fname)
+         return self.npz[fname]
+ 
++    def read(self, fname: str, member: str) -> np.ndarray:
++        """The values of an integer or float member."""
++        offset, dtype, shape = self.members(fname)[member]
++        if dtype == "bf16":
++            raise ValueError(f"{fname}: {member} is bfloat16")
++        with open(self.pack_dir / fname, "rb") as fp:
++            fp.seek(offset)
++            return np.fromfile(fp, dtype=np.dtype(dtype), count=int(np.prod(shape, dtype=np.int64))).reshape(shape)
++
++    def file_id(self, fname: str) -> int:
++        if fname not in self.files:
++            self.files.append(fname)
++        return self.files.index(fname)
++
+     def has(self, fname: str, member: str) -> bool:
+         return member in self.members(fname)
+ 
+     def shape(self, fname: str, member: str) -> tuple[int, ...]:
+         return self.members(fname)[member][2]
+ 
+-    def tensor(self, fname: str, member: str, dims: Iterable[int]) -> int:
+-        """A member of an .npz as a tensor of the given ggml dims (the reverse of a NumPy shape)."""
++    def tensor(self, fname: str, member: str, dims: Iterable[int], *, bits: bool = False) -> int:
++        """A member of an .npz or .safetensors file as a tensor of the given ggml dims (the reverse of a NumPy
++        shape). bits: the member holds one sign bit per element along the first ggml dimension."""
+         dims = tuple(int(d) for d in dims)
+-        name = f"{fname.removesuffix('.npz')}.{member}"
++        name = f"{fname.rsplit('.', 1)[0]}.{member}"
+         if name in self.tensor_ids:
+             tid = self.tensor_ids[name]
+-            if self.tensors[tid][4] != dims + (1,) * (4 - len(dims)):
++            if self.tensors[tid][4] != dims + (1,) * (4 - len(dims)) or bool(self.tensors[tid][5] & FLAG_SIGN_BITS) != bits:
+                 raise ValueError(f"{name}: used as {self.tensors[tid][4]} and as {dims}")
+             return tid
++        if member not in self.members(fname):
++            raise ValueError(f"{fname}: no tensor {member}")
+         offset, dtype, shape = self.members(fname)[member]
+         if dtype not in GGML_TYPES:
+             raise ValueError(f"{name}: unsupported dtype {dtype}")
+         gtype = GGML_TYPES[dtype]
+-        size = {gguf.GGMLQuantizationType.F32: 4, gguf.GGMLQuantizationType.F16: 2, gguf.GGMLQuantizationType.I8: 1, gguf.GGMLQuantizationType.I32: 4}[gtype]
+-        if int(np.prod(dims)) != int(np.prod(shape)):
++        n_stored = int(np.prod(shape, dtype=np.int64))
++        if bits:
++            if dtype != "|u1" or dims[0] % 8 or n_stored * 8 != int(np.prod(dims, dtype=np.int64)):
++                raise ValueError(f"{name}: {shape} bytes do not hold the sign bits of {dims}")
++        elif int(np.prod(dims, dtype=np.int64)) != n_stored:
+             raise ValueError(f"{name}: shape {shape} does not fill the dims {dims}")
+-        if offset + int(np.prod(dims)) * size > (self.pack_dir / fname).stat().st_size:
++        if offset + n_stored * GGML_TYPE_SIZES[gtype] > (self.pack_dir / fname).stat().st_size:
+             raise ValueError(f"{name}: ends past the end of {fname}")
+         if len(dims) > 4 or min(dims) < 1:
+             raise ValueError(f"{name}: invalid dims {dims}")
+-        if fname not in self.files:
+-            self.files.append(fname)
+-        return self._add(name, self.files.index(fname), offset, gtype, dims)
++        return self._add(name, self.file_id(fname), offset, gtype, dims, FLAG_SIGN_BITS if bits else 0)
++
++    def raw_tensor(self, fname: str, name: str, offset: int, gtype, dims: Iterable[int]) -> int:
++        """A byte range of a file without a header, read at run time."""
++        dims = tuple(int(d) for d in dims)
++        if len(dims) > 4 or min(dims) < 1:
++            raise ValueError(f"{name}: invalid dims {dims}")
++        if offset < 0 or offset + int(np.prod(dims, dtype=np.int64)) * GGML_TYPE_SIZES[gtype] > (self.pack_dir / fname).stat().st_size:
++            raise ValueError(f"{name}: ends past the end of {fname}")
++        return self._add(name, self.file_id(fname), offset, gtype, dims, FLAG_NO_LOAD)
+ 
+     def inline_tensor(self, name: str, values: np.ndarray, dims: Iterable[int]) -> int:
+         """A small int32 tensor made by the converter."""
+@@ -131,11 +194,11 @@ class LamqIndex:
+         self.inline.extend(int(v) for v in values.reshape(-1))
+         return self._add(name, -1, offset, gguf.GGMLQuantizationType.I32, dims)
+ 
+-    def _add(self, name: str, file: int, offset: int, gtype, dims: tuple[int, ...]) -> int:
++    def _add(self, name: str, file: int, offset: int, gtype, dims: tuple[int, ...], flags: int = 0) -> int:
+         if name in self.tensor_ids:
+             raise ValueError(f"duplicate tensor {name}")
+         self.tensor_ids[name] = len(self.tensors)
+-        self.tensors.append((name, file, offset, int(gtype), dims + (1,) * (4 - len(dims))))
++        self.tensors.append((name, file, offset, int(gtype), dims + (1,) * (4 - len(dims)), flags))
+         return self.tensor_ids[name]
+ 
+     def weight(self, name: str, kind: int, parts: list[dict], **refs: int) -> None:
+@@ -155,6 +218,7 @@ class LamqIndex:
+         writer.add_string("lamq.format", self.pack_format)
+         writer.add_string("lamq.pack_dir", pack_dir_rel)
+         writer.add_array("lamq.files", self.files)
++        arr("lamq.file_sizes", [(self.pack_dir / f).stat().st_size for f in self.files], i64)
+         if self.inline:
+             arr("lamq.inline", self.inline)
+ 
+@@ -163,11 +227,12 @@ class LamqIndex:
+         arr("lamq.tensor.offset", [t[2] for t in self.tensors], i64)
+         arr("lamq.tensor.type", [t[3] for t in self.tensors])
+         arr("lamq.tensor.dims", [d for t in self.tensors for d in t[4]], i64)
++        arr("lamq.tensor.flags", [t[5] for t in self.tensors])
+ 
+         writer.add_array("lamq.weight.names", [w["name"] for w in self.weights])
+         arr("lamq.weight.kind", [w["kind"] for w in self.weights])
+         arr("lamq.weight.part_count", [len(w["parts"]) for w in self.weights])
+-        for ref in ("signs_in", "signs_out", "row_scale", "lora_a", "lora_b", "row_perm"):
++        for ref in ("signs_in", "signs_out", "row_scale", "lora_a", "lora_b", "row_perm", "col_perm"):
+             arr(f"lamq.weight.{ref}", [w.get(ref, -1) for w in self.weights])
+ 
+         parts = [p for w in self.weights for p in w["parts"]]
+@@ -176,6 +241,10 @@ class LamqIndex:
+             arr(f"lamq.part.{ref}", [p.get(ref, -1) for p in parts])
+         arr("lamq.part.group", [p.get("group", 0) for p in parts])
+ 
++        # the PLE n-gram table of a Qwen4 pack: where each row is (bucket_ids, block_prefix), see llama_lamq_ple
++        for key, value in self.ple.items():
++            writer.add_int32(f"lamq.ple.{key}", value)
++
+ 
+ def inkling_steering_name(name: str) -> str:
+     """A steering tensor name of a LAMQ Inkling pack as the name the Inkling2 converter knows."""
+@@ -242,17 +311,7 @@ class LamqInkling2LoopModel(Inkling2LoopModel):
+         if (self.dir_model / "tokenizer.json").is_file():
+             super().set_vocab()
+             return
+-        # a pack without a tokenizer (test fixtures): one placeholder per token id
+-        logger.warning("LAMQ: no tokenizer in the pack, writing a placeholder vocabulary")
+-        n = self.hparams["unpadded_vocab_size"]
+-        w = self.gguf_writer
+-        w.add_tokenizer_model("gpt2")
+-        w.add_tokenizer_pre("default")
+-        w.add_token_list([f"<{i}>" for i in range(n)])
+-        w.add_token_types([gguf.TokenType.NORMAL] * n)
+-        w.add_token_merges(["< 0"])
+-        w.add_eos_token_id(self.hparams.get("eos_token_id", 0))
+-        w.add_add_bos_token(False)
++        placeholder_vocab(self.gguf_writer, self.hparams["unpadded_vocab_size"], self.hparams.get("eos_token_id", 0))
+ 
+     def set_gguf_parameters(self):
+         super().set_gguf_parameters()
+@@ -415,11 +474,369 @@ class LamqInkling2LoopModel(Inkling2LoopModel):
+         return idx
+ 
+ 
++# the format ids of Qwen4 expert maps (LAMQ runtime_cuda/qwen4/codec.py)
++QWEN4_EXPERT_FORMATS = {0: "rtr1", 1: "rtr2", 2: "rtr3", 3: "rtr4", 4: "lm4", 5: "lm5", 6: "lm6", 7: "lm8", 8: "nvfp4r"}
++
++
++def placeholder_vocab(writer: gguf.GGUFWriter, n: int, eos: int) -> None:
++    """A pack without a tokenizer (test fixtures): one placeholder per token id."""
++    logger.warning("LAMQ: no tokenizer in the pack, writing a placeholder vocabulary")
++    writer.add_tokenizer_model("gpt2")
++    writer.add_tokenizer_pre("default")
++    writer.add_token_list([f"<{i}>" for i in range(n)])
++    writer.add_token_types([gguf.TokenType.NORMAL] * n)
++    writer.add_token_merges(["< 0"])
++    writer.add_eos_token_id(eos)
++    writer.add_add_bos_token(False)
++
++
++def qwen4_load_hparams(pack_dir: Path, indexer_top_k: int | None = None) -> dict:
++    with open(pack_dir / "config.json", encoding="utf-8") as f:
++        hparams = json.load(f)
++    text = hparams.get("text_config", hparams)
++    if indexer_top_k is not None:
++        text["indexer_budget"] = indexer_top_k
++    return hparams
++
++
++class LamqQwen4Model(Qwen4ExpTextModel):
++    """Qwen4 from a LAMQ pack directory. With `dense`, a dict of ordinary tensors under the names of the original
++    checkpoint, those tensors are written in place of the lamq.* keys (the "dense twin" of a pack); the key
++    "ple_table" is the whole n-gram table [rows, dim]."""
++    model_arch = gguf.MODEL_ARCH.QWEN4EXP
++    no_mtp = True  # a pack has no MTP head
++
++    PREFIX = "model.language_model."
++
++    def __init__(self, dir_model: Path, ftype: gguf.LlamaFileType, fname_out: Path, *, dense: dict[str, Tensor] | None = None,
++                 indexer_top_k: int | None = None, **kwargs):
++        self._dense = dense
++        self.lamq: LamqIndex | None = None
++        super().__init__(dir_model, ftype, fname_out, hparams=qwen4_load_hparams(dir_model, indexer_top_k), **kwargs)
++        ple_meta = dir_model / "ple_ngram_meta.json"
++        if ple_meta.is_file():
++            self._ple_row_dim = int(json.loads(ple_meta.read_text())["dim"])
++        if dense is None:
++            self.lamq = self._build_index()
++
++    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
++        from safetensors.torch import load_file
++
++        # as _QwenMtpMixin.index_tensors
++        type(self)._original_block_count = self.hparams.get("text_config", self.hparams)["num_hidden_layers"]
++        type(self).opt_num_mtp_layers = 0
++
++        tensors: dict[str, Callable[[], Tensor]] = {}
++        source = {}
++        for name, t in load_file(str(self.dir_model / "steering.safetensors")).items():
++            # adapters and row scales belong to packed weights (lamq.* keys); split.* is for split packs
++            if name.startswith(("lora.", "stage4_row_scale.", "split.")):
++                continue
++            # the published packs call the convolutions convNd
++            source[name.replace(".convNd.", ".conv1d.")] = t
++        for name, t in (self._dense or {}).items():
++            if name in source:
++                raise ValueError(f"dense tensor {name} is also a steering tensor")
++            source[name] = t
++        for name, t in source.items():
++            item = (name, lambda t=t: t) if name == "ple_table" else self.filter_tensors((name, lambda t=t: t))
++            if item is not None:
++                tensors[item[0]] = item[1]
++        return tensors
++
++    def set_vocab(self):
++        if (self.dir_model / "tokenizer.json").is_file() or (self.dir_model / "tokenizer-compat" / "tokenizer.json").is_file():
++            super().set_vocab()
++            return
++        placeholder_vocab(self.gguf_writer, self.hparams["vocab_size"], self._eos_token_id())
++
++    def set_gguf_parameters(self):
++        super().set_gguf_parameters()
++        if self.lamq is not None:
++            out_dir = self.fname_out.parent if not self.fname_out.is_dir() else self.fname_out
++            self.lamq.add_to_gguf(self.gguf_writer, os.path.relpath(self.dir_model.resolve(), out_dir.resolve()))
++
++    def _merge_shared_input(self, new_name: str, data: Tensor, bid: int | None) -> Iterable[tuple[str, Tensor]]:
++        if self.lamq is not None:
++            # one half of every merged weight is packed (or may be): keep the separate tensors
++            yield (new_name, data)
++            return
++        yield from super()._merge_shared_input(new_name, data, bid)
++
++    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
++        if name == "ple_table":
++            yield gguf.TENSOR_NAMES[gguf.MODEL_TENSOR.PER_LAYER_TOKEN_EMBD] + ".weight", data_torch
++            return
++        for new_name, data in super().modify_tensors(data_torch, name, bid):
++            if self.lamq is not None and new_name in self.lamq.names():
++                raise ValueError(f"LAMQ: {new_name} is both a steering tensor and a packed weight")
++            yield new_name, data
++
++    # the GGUF name of a tensor of the original checkpoint
++    def _gguf_name(self, name: str) -> str:
++        item = self.filter_tensors((name, lambda: None))
++        if item is None:
++            raise ValueError(f"LAMQ: {name} is filtered out")
++        return self.map_tensor_name(item[0])
++
++    def _table(self, idx: LamqIndex, fname: str, prefix: str, fmt: str) -> int:
++        kind, k, g, log2_K = FORMATS[fmt]
++        if idx.has(fname, prefix + "lut"):
++            return idx.tensor(fname, prefix + "lut", (g, 1 << log2_K))
++        return idx.tensor("luts.safetensors", fmt, (g, 1 << log2_K))
++
++    def _rows_part(self, idx: LamqIndex, fname: str, prefix: str, fmt: str, m: int, n: int) -> dict:
++        """m rows of n weights of one format, stored under <prefix>: a part without its signs"""
++        if fmt == "fp16":
++            return {"fmt": "dense", "codes": idx.tensor(fname, prefix + "dense", (n, m))}
++        if fmt == "nvfp4r":
++            if n % 16:
++                raise ValueError(f"LAMQ: {fname} {prefix}: nvfp4r rows of {n} weights")
++            return {
++                "fmt": fmt,
++                "codes": idx.tensor(fname, prefix + "codes", (n // 2, m)),
++                "scales": idx.tensor(fname, prefix + "block_scales", (n // 16, m)),
++                "table": idx.tensor(fname, prefix + "outer", (1,)),
++                "signs_in": idx.tensor(fname, prefix + "s_blk", (16,)),
++            }
++        if fmt not in FORMATS or FORMATS[fmt][0] not in (KIND_RTR, KIND_LM):
++            raise NotImplementedError(f"LAMQ: {fname} {prefix}: format {fmt} is not supported")
++        kind, k, g, log2_K = FORMATS[fmt]
++        words = kind != KIND_LM or k == 5
++        if not words and (n * k) % 8:
++            raise ValueError(f"LAMQ: {fname} {prefix}: {n} weights of {k} bits do not fill whole bytes")
++        row = (n * k + 31) // 32 if words else n * k // 8
++        return {
++            "fmt": fmt,
++            "codes": idx.tensor(fname, prefix + "codes", (row, m)),
++            "scales": idx.tensor(fname, prefix + "scales", (m,)),
++            "table": self._table(idx, fname, prefix, fmt),
++        }
++
++    def _linear(self, idx: LamqIndex, layer: int, sub: str, info: dict, **refs: int) -> None:
++        fname = f"layer_{layer:02d}_packed.safetensors"
++        m, n = (int(d) for d in info["shape"])
++        prefix = f"lin.{sub}."
++        part = self._rows_part(idx, fname, prefix, info["fmt"], m, n)
++        if part["fmt"] in FORMATS and FORMATS[part["fmt"]][0] in (KIND_RTR, KIND_LM):
++            refs["signs_in"] = idx.tensor(fname, prefix + "s_in", (n,))
++        if info.get("out_rot"):
++            refs["signs_out"] = idx.tensor(fname, prefix + "s_out", (m,))
++        elif idx.has(fname, prefix + "s_out"):
++            raise ValueError(f"LAMQ: {fname}: {sub} has output signs but no output rotation")
++        steering = "steering.safetensors"
++        lora = f"lora.{layer}.{sub}."
++        if idx.has(steering, lora + "A") != idx.has(steering, lora + "B"):
++            raise ValueError(f"LAMQ: {lora}A and B do not come together")
++        if idx.has(steering, lora + "A"):
++            r = idx.shape(steering, lora + "A")[0]
++            refs["lora_a"] = idx.tensor(steering, lora + "A", (n, r))
++            refs["lora_b"] = idx.tensor(steering, lora + "B", (r, m))
++        elif info.get("lora_rank"):
++            raise ValueError(f"LAMQ: {fname}: {sub} has no adapter in steering.safetensors")
++        if idx.has(steering, f"stage4_row_scale.{layer}.{sub}"):
++            refs["row_scale"] = idx.tensor(steering, f"stage4_row_scale.{layer}.{sub}", (m,))
++        idx.weight(self._gguf_name(f"{self.PREFIX}layers.{layer}.{sub}.weight"), WEIGHT_DENSE, [part], **refs)
++
++    def _expert_parts(self, idx: LamqIndex, layer: int, side: str, rows: int, n: int, n_expert: int, formats: dict) -> list[dict]:
++        fname = f"layer_{layer:02d}_packed.safetensors"
++        fids = idx.read(fname, f"exp.{side}.fmt").astype(np.int64)
++        slot = idx.read(fname, f"exp.{side}.slot").astype(np.int64)
++        if fids.shape != (n_expert,) or slot.shape != (n_expert,):
++            raise ValueError(f"LAMQ: {fname}: {side} expert maps do not have {n_expert} entries")
++        parts = []
++        for fid in np.unique(fids).tolist():
++            fmt = QWEN4_EXPERT_FORMATS.get(fid)
++            if fmt is None:
++                raise NotImplementedError(f"LAMQ: {fname}: {side} experts of format id {fid} are not supported")
++            prefix = f"exp.{side}.{fmt}."
++            eids = idx.read(fname, prefix + "eids").astype(np.int64)
++            slots = len(eids)
++            slot_of = np.where(fids == fid, slot, -1)
++            members = np.flatnonzero(fids == fid)
++            if slot_of.max() >= slots or slot_of[members].min() < 0 or not np.array_equal(eids[slot_of[members]], members):
++                raise ValueError(f"LAMQ: {fname}: {prefix}eids and the slot map disagree")
++            info = formats.get(fmt, {}) if isinstance(formats, dict) else {}
++            if fmt == "nvfp4r":
++                part = {
++                    "fmt": fmt,
++                    "codes": idx.tensor(fname, prefix + "codes", (n // 2, rows, slots)),
++                    "scales": idx.tensor(fname, prefix + "block_scales", (n // 16, rows, slots)),
++                    "table": idx.tensor(fname, prefix + "outer", (slots,)),
++                    "signs_in": idx.tensor(fname, prefix + "s_blk", (16, slots)),
++                }
++            else:
++                kind, k, g, log2_K = FORMATS[fmt]
++                words = kind != KIND_LM or k == 5
++                part = {
++                    "fmt": fmt,
++                    "codes": idx.tensor(fname, prefix + "codes", ((n * k + 31) // 32 if words else n * k // 8, rows, slots)),
++                    "scales": idx.tensor(fname, prefix + "scales", (rows, slots)),
++                    "table": self._table(idx, fname, prefix, fmt),
++                }
++                if side == "dn":
++                    part["signs_in"] = idx.tensor(fname, prefix + "s_in_bits", (n, slots), bits=True)
++                if info.get("out_rot", True) and idx.has(fname, prefix + "s_out_bits"):
++                    part["signs_out"] = idx.tensor(fname, prefix + "s_out_bits", (rows, slots), bits=True)
++            part["slot_map"] = idx.inline_tensor(f"layer_{layer:02d}_packed.exp.{side}.{fmt}.slots", slot_of, (1, n_expert))
++            parts.append(part)
++        return parts
++
++    def _buckets(self, idx: LamqIndex, which: str, hidden: int, n_vocab: int) -> tuple[list[dict], int]:
++        """the parts of the embedding or the head, and the tensor that gives the row of each token"""
++        fname = f"{which}_packed.safetensors"
++        meta = json.loads((self.dir_model / f"{which}_meta.json").read_text())
++        if [int(d) for d in meta["shape"]] != [n_vocab, hidden]:
++            raise ValueError(f"LAMQ: {fname}: shape {meta['shape']}, expected {[n_vocab, hidden]}")
++        parts, row_of_token, start = [], np.full(n_vocab, -1, dtype=np.int64), 0
++        for bm in meta["buckets"]:
++            kb, rows, fmt = int(bm["bucket"]), int(bm["rows"]), bm["fmt"]
++            part = self._rows_part(idx, fname, f"b{kb}.", fmt, rows, hidden)
++            if fmt not in ("fp16", "nvfp4r"):
++                part["signs_in"] = idx.tensor(fname, f"b{kb}.s_in", (hidden,))
++            if fmt == "nvfp4r":
++                raise NotImplementedError(f"LAMQ: {fname}: nvfp4r buckets are not supported")
++            tokens = idx.read(fname, f"b{kb}.rows").astype(np.int64)
++            if tokens.shape != (rows,) or tokens.min() < 0 or tokens.max() >= n_vocab or np.any(row_of_token[tokens] >= 0):
++                raise ValueError(f"LAMQ: {fname}: b{kb}.rows is not a set of {rows} new tokens")
++            row_of_token[tokens] = start + np.arange(rows)
++            start += rows
++            parts.append(part)
++        if start != n_vocab or row_of_token.min() < 0:
++            raise ValueError(f"LAMQ: {fname}: the buckets hold {start} rows for {n_vocab} tokens")
++        if idx.has(fname, "row_to_bucket") and idx.has(fname, "row_to_local"):
++            starts = np.cumsum([0] + [int(bm["rows"]) for bm in meta["buckets"]])
++            if not np.array_equal(starts[idx.read(fname, "row_to_bucket").astype(np.int64)] + idx.read(fname, "row_to_local"), row_of_token):
++                raise ValueError(f"LAMQ: {fname}: row_to_bucket / row_to_local disagree with the buckets' rows")
++        return parts, idx.inline_tensor(f"{which}_packed.row_of_token", row_of_token, (n_vocab,))
++
++    def _ple(self, idx: LamqIndex) -> None:
++        d = self.dir_model
++        meta = json.loads((d / "ple_ngram_meta.json").read_text())
++        if meta.get("format") == "bf16_sharded":
++            raise NotImplementedError("LAMQ: sharded BF16 PLE tables are not supported")
++        n_rows, dim, block_rows, n_buckets = (int(meta[k]) for k in ("num_rows", "dim", "block_rows", "n_buckets"))
++        if dim & (dim - 1) or block_rows != 4096 or n_buckets != len(meta["buckets"]) or n_buckets > 255:
++            raise NotImplementedError(f"LAMQ: PLE table with dim {dim}, {block_rows}-row blocks and {n_buckets} buckets")
++        i8, i32, bf16 = gguf.GGMLQuantizationType.I8, gguf.GGMLQuantizationType.I32, gguf.GGMLQuantizationType.BF16
++        n_blocks = (n_rows + block_rows - 1) // block_rows
++        idx.ple = {
++            "bucket_ids": idx.raw_tensor("ple_ngram_index.bin", "ple_ngram_index.bucket_ids", 0, i8, (n_rows,)),
++            "block_prefix": idx.raw_tensor("ple_ngram_index.bin", "ple_ngram_index.block_prefix", n_rows, i32, (n_buckets, n_blocks)),
++            "block_rows": block_rows,
++        }
++        st = "ple_ngram_meta.safetensors"
++        parts, total = [], 0
++        for kb, bm in enumerate(meta["buckets"]):
++            fmt, rows, row_bytes, offset = bm["fmt"], int(bm["rows"]), int(bm.get("row_bytes", 0)), int(bm.get("byte_offset", 0))
++            if int(bm.get("bucket", kb)) != kb:
++                raise ValueError("LAMQ: PLE buckets are not in order")
++            total += rows
++            name = f"ple_ngram.b{kb}"
++            if fmt == "zero":
++                parts.append({"fmt": "zero"})
++            elif fmt == "mean":
++                parts.append({"fmt": "mean", "codes": idx.tensor(st, f"b{kb}.mean", (dim,))})
++            elif fmt == "fp16":
++                if row_bytes != 2 * dim:
++                    raise ValueError(f"LAMQ: PLE bucket {kb}: {row_bytes} bytes a row")
++                parts.append({"fmt": "dense", "codes": idx.raw_tensor("ple_ngram.bin", name, offset, bf16, (dim, rows))})
++            elif fmt in FORMATS and FORMATS[fmt][0] in (KIND_RTR, KIND_LM):
++                kind, k, g, log2_K = FORMATS[fmt]
++                code_bytes = 4 * ((dim * k + 31) // 32) if kind != KIND_LM or k == 5 else dim * k // 8
++                if row_bytes != code_bytes + 2:
++                    raise ValueError(f"LAMQ: PLE bucket {kb} ({fmt}): {row_bytes} bytes a row, expected {code_bytes + 2}")
++                # a row is its codes and then its float16 scale
++                parts.append({
++                    "fmt": fmt,
++                    "codes": idx.raw_tensor("ple_ngram.bin", name, offset, i8, (row_bytes, rows)),
++                    "table": idx.tensor("luts.safetensors", fmt, (g, 1 << log2_K)),
++                    "signs_in": idx.tensor(st, f"b{kb}.s_in", (dim,)),
++                })
++            else:
++                raise NotImplementedError(f"LAMQ: PLE bucket {kb}: format {fmt} is not supported")
++        if total != n_rows:
++            raise ValueError(f"LAMQ: the PLE buckets hold {total} rows of {n_rows}")
++        idx.weight(gguf.TENSOR_NAMES[gguf.MODEL_TENSOR.PER_LAYER_TOKEN_EMBD] + ".weight", WEIGHT_PLE, parts)
++
++    def _v_perm(self, head_dim: int) -> np.ndarray:
++        """row i of a weight whose value heads llama.cpp stores tiled is row perm[i] of the checkpoint's (grouped)"""
++        nk, nv = self.hparams["linear_num_key_heads"], self.hparams["linear_num_value_heads"]
++        return np.arange(nv * head_dim).reshape(nk, nv // nk, head_dim).transpose(1, 0, 2).reshape(-1)
++
++    def _build_index(self) -> LamqIndex:
++        d = self.dir_model
++        hp = self.hparams
++        manifest = json.loads((d / "manifest.json").read_text()) if (d / "manifest.json").is_file() else {}
++        pack_format = manifest.get("format", "")
++        if pack_format == "qwen4-packed-1-split":
++            raise NotImplementedError("LAMQ: Qwen4 split packs are not supported")
++        if pack_format != "qwen4-packed-1":
++            raise NotImplementedError(f"LAMQ: unsupported pack format {pack_format!r}")
++
++        idx = LamqIndex(d, pack_format)
++        hidden, n_vocab, n_expert = hp["hidden_size"], hp["vocab_size"], hp["num_experts"]
++        inter = hp["moe_intermediate_size"]
++        ple_layers = [i - 1 for i in hp.get("ple_layer_ids") or []]
++        nk, nv = hp["linear_num_key_heads"], hp["linear_num_value_heads"]
++        hk, hv = hp["linear_key_head_dim"], hp["linear_value_head_dim"]
++
++        parts, perm = self._buckets(idx, "embed", hidden, n_vocab)
++        idx.weight(self._gguf_name(self.PREFIX + "embed_tokens.weight"), WEIGHT_EMBD, parts, row_perm=perm)
++        parts, perm = self._buckets(idx, "head", hidden, n_vocab)
++        idx.weight(self._gguf_name("lm_head.weight"), WEIGHT_DENSE, parts, row_perm=perm)
++        if ple_layers:
++            self._ple(idx)
++
++        for i in range(hp["num_hidden_layers"]):
++            meta = json.loads((d / f"layer_{i:02d}_meta.json").read_text())
++            linear = hp["layer_types"][i] == "linear_attention"
++            want = {f"{hc}_hyper_connection.input_mix_weight_{w}" for hc in ("attn", "mlp") for w in ("down", "up")}
++            want |= {f"mlp.shared_expert.{w}_proj" for w in ("gate", "up", "down")}
++            want |= {"linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.out_proj"} if linear else {f"self_attn.{w}_proj" for w in "qkvo"}
++            if i in ple_layers:
++                want |= {"ple.key_proj", "ple.value_proj"}
++            if set(meta["linears"]) != want:
++                raise NotImplementedError(f"LAMQ: layer {i}: unexpected linears {sorted(set(meta['linears']) ^ want)}")
++            for sub, info in meta["linears"].items():
++                refs = {}
++                if linear and nk != nv and sub.startswith("linear_attn."):
++                    # llama.cpp keeps the value heads tiled over the key heads, the checkpoint grouped by key head
++                    name = f"layer_{i:02d}_packed.lin.{sub}"
++                    if sub.endswith("in_proj_qkv"):
++                        rows = np.concatenate([np.arange(2 * nk * hk), 2 * nk * hk + self._v_perm(hv)])
++                        refs["row_perm"] = idx.inline_tensor(name + ".row_perm", rows, (len(rows),))
++                    elif sub.endswith("in_proj_z"):
++                        refs["row_perm"] = idx.inline_tensor(name + ".row_perm", self._v_perm(hv), (nv * hv,))
++                    else:
++                        # the input: column perm[j] of the checkpoint's weight reads activation j
++                        cols = np.empty(nv * hv, dtype=np.int64)
++                        cols[self._v_perm(hv)] = np.arange(nv * hv)
++                        refs["col_perm"] = idx.inline_tensor(name + ".col_perm", cols, (nv * hv,))
++                self._linear(idx, i, sub, info, **refs)
++
++            # experts: gate and up rows together ([2 * inter, hidden], gate rows first), and down ([hidden, inter])
++            em = meta["experts"]
++            if (int(em["num_experts"]), int(em["hidden_size"]), int(em["intermediate_size"])) != (n_expert, hidden, inter):
++                raise ValueError(f"LAMQ: layer {i}: the experts do not match the config")
++            fname = f"layer_{i:02d}_packed.safetensors"
++            parts = self._expert_parts(idx, i, "gu", 2 * inter, hidden, n_expert, em["gu_formats"])
++            idx.weight(self.format_tensor_name(gguf.MODEL_TENSOR.FFN_GATE_UP_EXP, i), WEIGHT_EXPERTS, parts,
++                       signs_in=idx.tensor(fname, "exp.gu.s_in", (hidden,)))
++            parts = self._expert_parts(idx, i, "dn", hidden, inter, n_expert, em["dn_formats"])
++            idx.weight(self.format_tensor_name(gguf.MODEL_TENSOR.FFN_DOWN_EXP, i), WEIGHT_EXPERTS, parts)
++
++        logger.info(f"LAMQ: {len(idx.weights)} packed weights, {len(idx.tensors)} tensors in {len(idx.files)} files")
++        return idx
++
++
++
+ def main() -> None:
+     parser = argparse.ArgumentParser(description="Write the index GGUF of a LookAtMyQuant pack")
+     parser.add_argument("pack", type=Path, help="pack directory")
+     parser.add_argument("--outfile", type=Path, help="index GGUF (default: <pack>/lamq-index.gguf)")
+     parser.add_argument("--outtype", choices=["f32", "f16", "auto"], default="auto", help="type of the steering tensors")
++    parser.add_argument("--indexer-top-k", type=int, help="Qwen4: the QSA budget, in place of the config's indexer_budget")
+     parser.add_argument("--verbose", action="store_true")
+     args = parser.parse_args()
+     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO)
+@@ -428,12 +845,15 @@ def main() -> None:
+     outfile = args.outfile or args.pack / "lamq-index.gguf"
+ 
+     with torch.inference_mode():
+-        config = inkling_load_hparams(args.pack)
+-        arch = config.get("architectures", [""])[0]
+-        if not arch.startswith("Inkling2Loop"):
++        with open(args.pack / "config.json", encoding="utf-8") as f:
++            arch = json.load(f).get("architectures", [""])[0]
++        if arch.startswith("Inkling2Loop"):
++            model = LamqInkling2LoopModel(args.pack, ftype, outfile)
++        elif arch.startswith("Qwen4"):
++            model = LamqQwen4Model(args.pack, ftype, outfile, indexer_top_k=args.indexer_top_k)
++        else:
+             logger.error(f"LAMQ: unsupported architecture {arch!r}")
+             sys.exit(1)
+-        model = LamqInkling2LoopModel(args.pack, ftype, outfile)
+         model.write()
+     logger.info(f"LAMQ: index written to {model.fname_out}")
+ 
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index f8f6d7c..a8bdd13 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -144,7 +144,10 @@ void llm_graph_input_lamq_embd::set_input(const llama_ubatch * ubatch) {
+     embd.decode(ubatch->token, n_tokens, data.data(), ids.data());
+ 
+     ggml_backend_tensor_set(rows,    data.data(), 0, data.size() * sizeof(float));
+-    ggml_backend_tensor_set(buckets, ids.data(),  0, ids.size() * sizeof(int32_t));
++    if (!embd.host_rot) {
++        // rotated back in the graph, with the signs of each row's bucket
++        ggml_backend_tensor_set(buckets, ids.data(),  0, ids.size() * sizeof(int32_t));
++    }
+ }
+ 
+ bool llm_graph_input_lamq_embd::can_reuse(const llm_graph_params & params) {
+@@ -2877,7 +2880,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
+     // mixed path (ubatch.is_mixed()): set_rows the token rows into a copy of the embd rows, with its own inputs as select branches must not share tensors
+     // TODO: use inp->tokens and inp->embd once ggml_build_forward_select allows it
+     // the rows of a LAMQ packed embedding are decoded on the host (llm_graph_input_lamq_embd)
+-    const llama_lamq_embd * lamq_embd = model.lamq.embd.handle == tok_embd ? &model.lamq.embd : nullptr;
++    const llama_lamq_embd * lamq_embd = tok_embd && model.lamq.embd.handle == tok_embd ? &model.lamq.embd : nullptr;
+ 
+     const bool has_mixed = llm_arch_supports_mixed_batch(model.arch) && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !lamq_embd;
+     if (lamq_embd && ubatch.is_mixed()) {
+diff --git a/src/llama-lamq.cpp b/src/llama-lamq.cpp
+index ce0f433..a84d4fb 100644
+--- a/src/llama-lamq.cpp
++++ b/src/llama-lamq.cpp
+@@ -4,12 +4,20 @@
+ 
+ #include <cerrno>
+ #include <cinttypes>
++#include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <map>
+ #include <stdexcept>
+ 
++#ifndef _WIN32
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#endif
++
+ //
+ // graphs
+ //
+@@ -22,6 +30,16 @@ static ggml_tensor * lamq_rot(ggml_context * ctx, ggml_tensor * x, ggml_tensor *
+     return ggml_lamq_rot(ctx, x, signs, ids, dir, paley);
+ }
+ 
++// x [n, columns] with its rows picked by perm: [n', columns]
++static ggml_tensor * lamq_get_rows0(ggml_context * ctx, ggml_tensor * x, ggml_tensor * perm) {
++    // get_rows picks along the last dimension
++    if (x->ne[1] == 1) {
++        return ggml_reshape_2d(ctx, ggml_get_rows(ctx, ggml_reshape_2d(ctx, x, 1, x->ne[0]), perm), perm->ne[0], 1);
++    }
++    ggml_tensor * res = ggml_get_rows(ctx, ggml_cont(ctx, ggml_transpose(ctx, x)), perm);
++    return ggml_cont(ctx, ggml_transpose(ctx, res));
++}
++
+ ggml_tensor * llama_lamq_build_mm(
+         ggml_context * ctx,
+         const llama_lamq_weight & w,
+@@ -34,6 +52,10 @@ ggml_tensor * llama_lamq_build_mm(
+     // the packed ops take [n, columns]
+     ggml_tensor * x = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx, cur);
+     x = ggml_reshape_2d(ctx, x, n, n_cols);
++    if (w.col_perm) {
++        // the adapter reads the permuted input too: it belongs to the matrix as the pack stores it
++        x = lamq_get_rows0(ctx, x, w.col_perm);
++    }
+ 
+     ggml_tensor * x_rot = w.signs_in ? lamq_rot(ctx, x, w.signs_in, nullptr, GGML_LAMQ_ROT_IN) : x;
+ 
+@@ -41,7 +63,9 @@ ggml_tensor * llama_lamq_build_mm(
+     for (const llama_lamq_part & p : w.parts) {
+         GGML_ASSERT(p.slot_map == nullptr && p.signs_out == nullptr);
+         ggml_tensor * x_p = p.signs_in ? lamq_rot(ctx, x, p.signs_in, nullptr, GGML_LAMQ_ROT_IN) : x_rot;
+-        ggml_tensor * y_p = ggml_lamq_mul_mat(ctx, p.codes, x_p, p.scales, p.table, nullptr, p.fmt);
++        ggml_tensor * y_p = p.dense
++            ? ggml_mul_mat(ctx, p.dense, x_p)
++            : ggml_lamq_mul_mat(ctx, p.codes, x_p, p.scales, p.table, nullptr, p.fmt);
+         res = res ? ggml_concat(ctx, res, y_p, 0) : y_p;
+     }
+ 
+@@ -56,14 +80,7 @@ ggml_tensor * llama_lamq_build_mm(
+         res = ggml_add(ctx, res, ggml_mul_mat(ctx, w.lora_b, ggml_mul_mat(ctx, w.lora_a, x)));
+     }
+     if (w.row_perm) {
+-        // get_rows picks along the last dimension
+-        const int64_t m = res->ne[0];
+-        if (n_cols == 1) {
+-            res = ggml_get_rows(ctx, ggml_reshape_2d(ctx, res, 1, m), w.row_perm);
+-        } else {
+-            res = ggml_get_rows(ctx, ggml_cont(ctx, ggml_transpose(ctx, res)), w.row_perm);
+-            res = ggml_cont(ctx, ggml_transpose(ctx, res));
+-        }
++        res = lamq_get_rows0(ctx, ggml_reshape_2d(ctx, res, res->ne[0], n_cols), w.row_perm);
+     }
+ 
+     return ggml_reshape_4d(ctx, res, ggml_nelements(res) / n_cols, cur->ne[1], cur->ne[2], cur->ne[3]);
+@@ -76,7 +93,7 @@ ggml_tensor * llama_lamq_build_mm_id(
+         ggml_tensor * ids) {
+     GGML_ASSERT(!w.parts.empty());
+     // experts have no adapters and keep their row order
+-    GGML_ASSERT(w.lora_a == nullptr && w.lora_b == nullptr && w.row_perm == nullptr);
++    GGML_ASSERT(w.lora_a == nullptr && w.lora_b == nullptr && w.row_perm == nullptr && w.col_perm == nullptr);
+ 
+     const int64_t n        = cur->ne[0];
+     const int64_t n_ids    = ids->ne[0];
+@@ -124,7 +141,15 @@ ggml_tensor * llama_lamq_build_mm_id(
+         }
+ 
+         // columns of experts that are not in this part come out as zeros, also from the rotation
+-        ggml_tensor * y_p = ggml_lamq_mul_mat(ctx, p.codes, x_p, p.scales, p.table, slots, p.fmt);
++        ggml_tensor * y_p;
++        if (p.dense) {
++            // the stock op has no "no expert" id: such columns read slot 0, and their activation is zero
++            GGML_ASSERT(p.signs_in && p.slot_map && p.slot_map0);
++            ggml_tensor * slots0 = ggml_reshape_2d(ctx, ggml_get_rows(ctx, p.slot_map0, ids_flat), n_ids, n_tokens);
++            y_p = ggml_mul_mat_id(ctx, p.dense, x_p, slots0);
++        } else {
++            y_p = ggml_lamq_mul_mat(ctx, p.codes, x_p, p.scales, p.table, slots, p.fmt);
++        }
+         if (p.signs_out) {
+             y_p = lamq_rot(ctx, y_p, p.signs_out, slots, GGML_LAMQ_ROT_OUT);
+         }
+@@ -155,7 +180,7 @@ ggml_tensor * llama_lamq_build_embd(
+         ggml_tensor * bucket_ids) {
+     GGML_ASSERT(rows->ne[0] == embd.n_embd && rows->ne[1] == 1 && bucket_ids->ne[0] == 1 && rows->ne[2] == bucket_ids->ne[1]);
+ 
+-    ggml_tensor * res = lamq_rot(ctx, rows, embd.signs, bucket_ids, GGML_LAMQ_ROT_OUT);
++    ggml_tensor * res = embd.host_rot ? rows : lamq_rot(ctx, rows, embd.signs, bucket_ids, GGML_LAMQ_ROT_OUT);
+ 
+     return ggml_reshape_2d(ctx, res, rows->ne[0], rows->ne[2]);
+ }
+@@ -204,6 +229,157 @@ static void lamq_decode_row(const ggml_lamq_format & fmt, const uint8_t * row, i
+     }
+ }
+ 
++// the normalised Walsh-Hadamard transform of x [n], n a power of two, then the signs: ROT_OUT on the host
++static void lamq_rot_out_host(float * x, int64_t n, const float * signs) {
++    for (int64_t h = 1; h < n; h <<= 1) {
++        for (int64_t i = 0; i < n; i += 2 * h) {
++            for (int64_t j = i; j < i + h; ++j) {
++                const float a = x[j];
++                const float b = x[j + h];
++                x[j]     = a + b;
++                x[j + h] = a - b;
++            }
++        }
++    }
++    const float norm = 1.0f / sqrtf((float) n);
++    for (int64_t j = 0; j < n; ++j) {
++        x[j] = x[j] * norm * signs[j];
++    }
++}
++
++static inline float lamq_bf16_to_f32(uint16_t v) {
++    const uint32_t bits = (uint32_t) v << 16;
++    float f;
++    memcpy(&f, &bits, sizeof(f));
++    return f;
++}
++
++void llama_lamq_ple_hash(
++        const int64_t  * ctx,
++        int64_t          n_gram,
++        int64_t          heads_per_gram,
++        const uint64_t * multipliers,
++        const uint32_t * head_vocab_sizes,
++        const uint32_t * head_offsets,
++        bool             signed_mod,
++        int32_t        * rows) {
++    for (int64_t n = 2; n <= n_gram; ++n) {
++        // the products wrap, as int64 products do in the original
++        uint64_t mixed = (uint64_t) ctx[0] * multipliers[0];
++        for (int64_t j = 1; j < n; ++j) {
++            mixed ^= (uint64_t) ctx[j] * multipliers[j];
++        }
++        for (int64_t g = 0; g < heads_per_gram; ++g) {
++            const int64_t h = (n - 2) * heads_per_gram + g;
++            const int64_t v = head_vocab_sizes[h];
++            int64_t r;
++            if (signed_mod) {
++                r = (int64_t) mixed % v;
++                if (r < 0) {
++                    r += v;
++                }
++            } else {
++                r = (int64_t) (mixed % (uint64_t) v);
++            }
++            rows[h] = (int32_t) (r + head_offsets[h]);
++        }
++    }
++}
++
++struct llama_lamq_ple::files {
++    int             fd_table    = -1;
++    int             fd_index    = -1;
++    void *          map         = nullptr;
++    size_t          map_size    = 0;
++    const uint8_t * bucket_ids  = nullptr; // [n_rows]
++    const uint8_t * block_prefix = nullptr; // u32 [n_blocks][n_buckets], not aligned
++    std::string     path_table;
++
++    ~files() {
++#ifndef _WIN32
++        if (map) {
++            munmap(map, map_size);
++        }
++        if (fd_index >= 0) {
++            close(fd_index);
++        }
++        if (fd_table >= 0) {
++            close(fd_table);
++        }
++#endif
++    }
++};
++
++void llama_lamq_ple::lookup(const int32_t * rows, int64_t n, float * out) const {
++#ifdef _WIN32
++    GGML_UNUSED(rows); GGML_UNUSED(n); GGML_UNUSED(out);
++    throw std::runtime_error("lamq: the PLE table reader is not implemented on this platform");
++#else
++    GGML_ASSERT(io);
++    const size_t n_buckets = buckets.size();
++    std::vector<uint8_t> raw;
++
++    for (int64_t i = 0; i < n; ++i) {
++        const int64_t r = rows[i];
++        float * dst = out + i * dim;
++        if (r < 0 || r >= n_rows) {
++            throw std::runtime_error(format("lamq: PLE row %" PRId64 " is outside the table of %" PRId64 " rows", r, n_rows));
++        }
++        const uint8_t kb = io->bucket_ids[r];
++        if (kb >= n_buckets) {
++            throw std::runtime_error(format("lamq: PLE row %" PRId64 " is in bucket %d of %zu", r, kb, n_buckets));
++        }
++        const bucket & b = buckets[kb];
++        if (b.kind == llama_lamq_index::PART_ZERO) {
++            std::fill(dst, dst + dim, 0.0f);
++            continue;
++        }
++        if (b.kind == llama_lamq_index::PART_MEAN) {
++            std::copy(b.mean.begin(), b.mean.end(), dst);
++            continue;
++        }
++
++        // the place of the row in its bucket
++        const int64_t block = r / block_rows;
++        uint32_t prefix;
++        memcpy(&prefix, io->block_prefix + (block * n_buckets + kb) * sizeof(uint32_t), sizeof(prefix));
++        int64_t loc = prefix;
++        for (int64_t j = block * block_rows; j < r; ++j) {
++            loc += io->bucket_ids[j] == kb;
++        }
++        if (loc >= b.n_rows) {
++            throw std::runtime_error(format("lamq: PLE row %" PRId64 " is row %" PRId64 " of a bucket of %" PRId64, r, loc, b.n_rows));
++        }
++
++        raw.resize(b.row_bytes);
++        const off_t offset = (off_t) (b.offset + loc * b.row_bytes);
++        size_t done = 0;
++        while (done < raw.size()) {
++            const ssize_t got = pread(io->fd_table, raw.data() + done, raw.size() - done, offset + (off_t) done);
++            if (got <= 0) {
++                throw std::runtime_error(format("lamq: cannot read %zu bytes at %lld of %s", raw.size(), (long long) offset, io->path_table.c_str()));
++            }
++            done += (size_t) got;
++        }
++
++        if (b.kind == llama_lamq_index::PART_DENSE) {
++            for (int64_t j = 0; j < dim; ++j) {
++                uint16_t v;
++                memcpy(&v, raw.data() + 2 * j, sizeof(v));
++                dst[j] = lamq_bf16_to_f32(v);
++            }
++            continue;
++        }
++
++        // the codes, then the float16 scale of the row
++        ggml_fp16_t scale;
++        memcpy(&scale, raw.data() + b.row_bytes - 2, sizeof(scale));
++        lamq_decode_row(b.fmt, raw.data(), dim, b.table.data(), ggml_fp16_to_fp32(scale), dst);
++        lamq_rot_out_host(dst, dim, b.signs.data());
++    }
++#endif
++}
++
+ void llama_lamq_embd::decode(const int32_t * tokens, int64_t n_tokens, float * rows, int32_t * bucket_ids) const {
+     for (int64_t i = 0; i < n_tokens; ++i) {
+         if (tokens[i] < 0 || (size_t) tokens[i] >= row_of_token.size()) {
+@@ -216,9 +392,16 @@ void llama_lamq_embd::decode(const int32_t * tokens, int64_t n_tokens, float * r
+         }
+         GGML_ASSERT(b < buckets.size());
+         const bucket & bk = buckets[b];
++        bucket_ids[i] = (int32_t) b;
++        if (!bk.dense.empty()) {
++            memcpy(rows + i * n_embd, bk.dense.data() + row * n_embd, n_embd * sizeof(float));
++            continue;
++        }
+         const size_t row_size = ggml_lamq_row_size(bk.fmt, n_embd);
+         lamq_decode_row(bk.fmt, bk.codes.data() + row * row_size, n_embd, bk.table.data(), bk.scales[row], rows + i * n_embd);
+-        bucket_ids[i] = (int32_t) b;
++        if (host_rot) {
++            lamq_rot_out_host(rows + i * n_embd, n_embd, bk.signs.data());
++        }
+     }
+ }
+ 
+@@ -305,7 +488,9 @@ std::unique_ptr<llama_lamq_index> llama_lamq_index::load(const gguf_context * me
+     }
+ 
+     idx->files       = get_strs(meta, "lamq.files");
++    idx->file_sizes  = get_arr<int64_t>(meta, "lamq.file_sizes", GGUF_TYPE_INT64);
+     idx->inline_data = get_arr<int32_t>(meta, "lamq.inline", GGUF_TYPE_INT32, false);
++    check_n("lamq.file_sizes", idx->file_sizes.size(), idx->files.size());
+ 
+     // tensors
+     {
+@@ -314,12 +499,14 @@ std::unique_ptr<llama_lamq_index> llama_lamq_index::load(const gguf_context * me
+         const auto offset = get_arr<int64_t>(meta, "lamq.tensor.offset", GGUF_TYPE_INT64);
+         const auto type   = get_arr<int32_t>(meta, "lamq.tensor.type",   GGUF_TYPE_INT32);
+         const auto dims   = get_arr<int64_t>(meta, "lamq.tensor.dims",   GGUF_TYPE_INT64);
++        const auto flags  = get_arr<int32_t>(meta, "lamq.tensor.flags",  GGUF_TYPE_INT32);
+ 
+         const size_t n = names.size();
+         check_n("lamq.tensor.file",   file.size(),   n);
+         check_n("lamq.tensor.offset", offset.size(), n);
+         check_n("lamq.tensor.type",   type.size(),   n);
+         check_n("lamq.tensor.dims",   dims.size(),   4 * n);
++        check_n("lamq.tensor.flags",  flags.size(),  n);
+ 
+         idx->tensors.resize(n);
+         for (size_t i = 0; i < n; ++i) {
+@@ -328,12 +515,16 @@ std::unique_ptr<llama_lamq_index> llama_lamq_index::load(const gguf_context * me
+             t.file   = file[i];
+             t.offset = offset[i];
+             t.type   = (ggml_type) type[i];
++            t.flags  = flags[i];
+             if (t.file < -1 || t.file >= (int32_t) idx->files.size() || t.offset < 0) {
+                 throw std::runtime_error(format("lamq: tensor %s is in no file", t.name.c_str()));
+             }
+-            if (t.type != GGML_TYPE_F32 && t.type != GGML_TYPE_F16 && t.type != GGML_TYPE_I8 && t.type != GGML_TYPE_I32) {
++            if (t.type != GGML_TYPE_F32 && t.type != GGML_TYPE_F16 && t.type != GGML_TYPE_BF16 && t.type != GGML_TYPE_I8 && t.type != GGML_TYPE_I32) {
+                 throw std::runtime_error(format("lamq: tensor %s has an unsupported type %d", t.name.c_str(), type[i]));
+             }
++            if ((t.flags & ~(TENSOR_SIGN_BITS | TENSOR_NO_LOAD)) || ((t.flags & TENSOR_SIGN_BITS) && (t.type != GGML_TYPE_I8 || t.file < 0))) {
++                throw std::runtime_error(format("lamq: tensor %s has invalid flags %d", t.name.c_str(), t.flags));
++            }
+             int64_t n_elements = 1;
+             for (int d = 0; d < 4; ++d) {
+                 t.ne[d] = dims[4 * i + d];
+@@ -345,6 +536,12 @@ std::unique_ptr<llama_lamq_index> llama_lamq_index::load(const gguf_context * me
+             if (t.file == -1 && (t.type != GGML_TYPE_I32 || (uint64_t) t.offset + n_elements > idx->inline_data.size())) {
+                 throw std::runtime_error(format("lamq: tensor %s is not in lamq.inline", t.name.c_str()));
+             }
++            if ((t.flags & TENSOR_SIGN_BITS) && t.ne[0] % 8 != 0) {
++                throw std::runtime_error(format("lamq: tensor %s has sign bits that do not fill whole bytes", t.name.c_str()));
++            }
++            if (t.file >= 0 && (t.offset > idx->file_sizes[t.file] || t.n_bytes() > idx->file_sizes[t.file] - t.offset)) {
++                throw std::runtime_error(format("lamq: tensor %s ends past the end of %s", t.name.c_str(), idx->files[t.file].c_str()));
++            }
+         }
+     }
+ 
+@@ -361,13 +558,13 @@ std::unique_ptr<llama_lamq_index> llama_lamq_index::load(const gguf_context * me
+         const auto kind       = get_arr<int32_t>(meta, "lamq.weight.kind",       GGUF_TYPE_INT32);
+         const auto part_count = get_arr<int32_t>(meta, "lamq.weight.part_count", GGUF_TYPE_INT32);
+ 
+-        const char * w_keys[6] = { "lamq.weight.signs_in", "lamq.weight.signs_out", "lamq.weight.row_scale", "lamq.weight.lora_a", "lamq.weight.lora_b", "lamq.weight.row_perm" };
+-        std::vector<int32_t> w_refs[6];
++        const char * w_keys[7] = { "lamq.weight.signs_in", "lamq.weight.signs_out", "lamq.weight.row_scale", "lamq.weight.lora_a", "lamq.weight.lora_b", "lamq.weight.row_perm", "lamq.weight.col_perm" };
++        std::vector<int32_t> w_refs[7];
+ 
+         const size_t n = names.size();
+         check_n("lamq.weight.kind",       kind.size(),       n);
+         check_n("lamq.weight.part_count", part_count.size(), n);
+-        for (int k = 0; k < 6; ++k) {
++        for (int k = 0; k < 7; ++k) {
+             w_refs[k] = get_arr<int32_t>(meta, w_keys[k], GGUF_TYPE_INT32);
+             check_n(w_keys[k], w_refs[k].size(), n);
+         }
+@@ -397,13 +594,15 @@ std::unique_ptr<llama_lamq_index> llama_lamq_index::load(const gguf_context * me
+             w.lora_a    = ref(w_keys[3], w_refs[3][i]);
+             w.lora_b    = ref(w_keys[4], w_refs[4][i]);
+             w.row_perm  = ref(w_keys[5], w_refs[5][i]);
++            w.col_perm  = ref(w_keys[6], w_refs[6][i]);
+ 
+-            if (w.kind < WEIGHT_DENSE || w.kind > WEIGHT_EMBD || part_count[i] < 1 || ip + part_count[i] > n_parts) {
++            if (w.kind < WEIGHT_DENSE || w.kind > WEIGHT_PLE || part_count[i] < 1 || ip + part_count[i] > n_parts) {
+                 throw std::runtime_error(format("lamq: weight %s has an invalid kind or part count", w.name.c_str()));
+             }
+             for (int32_t j = 0; j < part_count[i]; ++j, ++ip) {
+                 part p;
+-                p.fmt.kind   = (ggml_lamq_kind) p_format[4 * ip + 0];
++                p.kind       = p_format[4 * ip + 0];
++                p.fmt.kind   = (ggml_lamq_kind) (p.kind <= PART_LM ? p.kind : PART_RTR);
+                 p.fmt.k      = p_format[4 * ip + 1];
+                 p.fmt.g      = p_format[4 * ip + 2];
+                 p.fmt.log2_K = p_format[4 * ip + 3];
+@@ -414,9 +613,19 @@ std::unique_ptr<llama_lamq_index> llama_lamq_index::load(const gguf_context * me
+                 p.signs_out  = ref(p_keys[4], p_refs[4][ip]);
+                 p.slot_map   = ref(p_keys[5], p_refs[5][ip]);
+                 p.group      = p_group[ip];
+-                if (p.codes < 0 || p.scales < 0 || p.table < 0 ||
+-                        p.fmt.kind < GGML_LAMQ_KIND_RTR || p.fmt.kind > GGML_LAMQ_KIND_LM ||
+-                        p.fmt.k < 1 || p.fmt.k > 8 || p.fmt.g < 1 || p.fmt.log2_K < 1 || p.fmt.log2_K > 12) {
++                bool ok = p.kind >= PART_RTR && p.kind <= PART_ZERO;
++                if (ok && p.kind <= PART_LM) {
++                    // a row of the PLE table carries its own scale
++                    ok = p.codes >= 0 && (p.scales >= 0 || w.kind == WEIGHT_PLE) && p.table >= 0 &&
++                        p.fmt.k >= 1 && p.fmt.k <= 8 && p.fmt.g >= 1 && p.fmt.log2_K >= 1 && p.fmt.log2_K <= 12;
++                } else if (ok && p.kind == PART_NVFP4R) {
++                    ok = p.codes >= 0 && p.scales >= 0 && p.table >= 0 && p.signs_in >= 0 && w.kind != WEIGHT_PLE && w.kind != WEIGHT_EMBD;
++                } else if (ok && p.kind == PART_ZERO) {
++                    ok = w.kind == WEIGHT_PLE;
++                } else if (ok) {
++                    ok = p.codes >= 0 && (p.kind == PART_DENSE || w.kind == WEIGHT_PLE);
++                }
++                if (!ok) {
+                     throw std::runtime_error(format("lamq: weight %s has an invalid part", w.name.c_str()));
+                 }
+                 w.parts.push_back(p);
+@@ -428,6 +637,33 @@ std::unique_ptr<llama_lamq_index> llama_lamq_index::load(const gguf_context * me
+         check_n("lamq.part.group", n_parts, ip);
+     }
+ 
++    // the PLE table
++    {
++        const auto get_i32 = [&](const char * key) {
++            const int64_t kid = gguf_find_key(meta, key);
++            if (kid < 0 || gguf_get_kv_type(meta, kid) != GGUF_TYPE_INT32) {
++                throw std::runtime_error(format("lamq: key %s not found or not an int32", key));
++            }
++            return gguf_get_val_i32(meta, kid);
++        };
++        for (const weight & w : idx->weights) {
++            if (w.kind != WEIGHT_PLE) {
++                continue;
++            }
++            if (idx->ple_bucket_ids >= 0) {
++                throw std::runtime_error("lamq: more than one PLE table");
++            }
++            idx->ple_bucket_ids   = ref("lamq.ple.bucket_ids",   get_i32("lamq.ple.bucket_ids"));
++            idx->ple_block_prefix = ref("lamq.ple.block_prefix", get_i32("lamq.ple.block_prefix"));
++            idx->ple_block_rows   = get_i32("lamq.ple.block_rows");
++            if (idx->ple_bucket_ids < 0 || idx->ple_block_prefix < 0 || idx->ple_block_rows < 1) {
++                throw std::runtime_error("lamq: the PLE table has no index");
++            }
++        }
++    }
++
++    idx->check_shapes();
++
+     ggml_init_params params = {
+         /*.mem_size   =*/ (ggml_tensor_overhead() + 64) * (idx->weights.size() + 1),
+         /*.mem_buffer =*/ NULL,
+@@ -462,11 +698,449 @@ ggml_tensor * llama_lamq_index::make_handle(const std::string & name, ggml_backe
+     return t;
+ }
+ 
++void llama_lamq_index::check_files() const {
++#ifndef _WIN32
++    for (size_t i = 0; i < files.size(); ++i) {
++        const std::string path = dir + "/" + files[i];
++        struct stat st;
++        if (stat(path.c_str(), &st) != 0) {
++            throw std::runtime_error(format("lamq: cannot open %s: %s", path.c_str(), strerror(errno)));
++        }
++        if ((int64_t) st.st_size != file_sizes[i]) {
++            throw std::runtime_error(format("lamq: %s has %lld bytes, the index was made for a file of %" PRId64 " (convert the pack again)",
++                        path.c_str(), (long long) st.st_size, file_sizes[i]));
++        }
++    }
++#endif
++}
++
++void llama_lamq_index::check_shapes() const {
++    const auto is_float = [](const tensor & t) { return t.type == GGML_TYPE_F32 || t.type == GGML_TYPE_F16 || t.type == GGML_TYPE_BF16; };
++    const auto is_sign  = [](const tensor & t) { return t.type == GGML_TYPE_F32 || t.type == GGML_TYPE_F16 || t.type == GGML_TYPE_I8; };
++    const auto is_pow2  = [](int64_t n) { return n > 0 && (n & (n - 1)) == 0; };
++
++    for (const weight & w : weights) {
++        const auto bad = [&](const char * what) {
++            throw std::runtime_error(format("lamq: weight %s: %s", w.name.c_str(), what));
++        };
++        const auto loaded = [&](int32_t it) -> const tensor * {
++            if (it < 0) {
++                return nullptr;
++            }
++            if (tensors[it].flags & TENSOR_NO_LOAD) {
++                bad("a tensor that is read at run time is used as a loaded one");
++            }
++            return &tensors[it];
++        };
++        // rows of n weights in a trellis or Lloyd-Max format
++        const auto check_packed = [&](const part & p, const tensor & codes, int64_t n, size_t extra_bytes) {
++            const ggml_lamq_format & f = p.fmt;
++            bool ok = true;
++            switch (f.kind) {
++                case GGML_LAMQ_KIND_RTR: ok = f.g == 1 && f.log2_K == 12 && (n * f.k) % 32 == 0 && codes.type == GGML_TYPE_I32; break;
++                case GGML_LAMQ_KIND_HT:  ok = n % f.g == 0 && f.k * f.g <= 12 && (n * f.k) % 32 == 0 && codes.type == GGML_TYPE_I32; break;
++                case GGML_LAMQ_KIND_LM:
++                    ok = f.g == 1 && f.log2_K == f.k && (f.k == 4 || f.k == 5 || f.k == 6 || f.k == 8) && ((n * f.k) % 8 == 0 || f.k == 5) &&
++                        codes.type == (f.k == 5 ? GGML_TYPE_I32 : GGML_TYPE_I8);
++                    break;
++            }
++            // a row of the PLE table is bytes whatever its format
++            if (extra_bytes > 0) {
++                ok = ok || codes.type == GGML_TYPE_I8;
++                ok = ok && (f.kind != GGML_LAMQ_KIND_LM || (n * f.k) % 8 == 0 || f.k == 5) && (f.kind == GGML_LAMQ_KIND_LM || (n * f.k) % 32 == 0);
++            }
++            if (!ok) {
++                bad("a part's format does not fit its rows");
++            }
++            if ((size_t) codes.ne[0] * ggml_type_size(codes.type) != ggml_lamq_row_size(f, n) + extra_bytes) {
++                bad("a part's codes do not have the row size of its format");
++            }
++            const tensor & table = tensors[p.table];
++            if (!is_float(table) || (table.flags & TENSOR_NO_LOAD) || table.ne[0] != f.g || table.ne[1] != ((int64_t) 1 << f.log2_K) || table.ne[2] != 1) {
++                bad("a part's table does not fit its format");
++            }
++        };
++
++        if (w.kind == WEIGHT_PLE) {
++            if (w.signs_in >= 0 || w.signs_out >= 0 || w.row_scale >= 0 || w.lora_a >= 0 || w.lora_b >= 0 || w.row_perm >= 0 || w.col_perm >= 0) {
++                bad("a PLE table has no signs, scales, adapters or orders of its own");
++            }
++            if (ple_bucket_ids < 0 || ple_block_prefix < 0) {
++                bad("the PLE table has no index");
++            }
++            const tensor & ids    = tensors[ple_bucket_ids];
++            const tensor & prefix = tensors[ple_block_prefix];
++            const int64_t n_rows  = ids.ne[0];
++            if (ids.type != GGML_TYPE_I8 || prefix.type != GGML_TYPE_I32 || ids.file != prefix.file || ids.file < 0 ||
++                    !(ids.flags & TENSOR_NO_LOAD) || !(prefix.flags & TENSOR_NO_LOAD) || ids.n_elements() != n_rows ||
++                    w.parts.size() > 255 || prefix.ne[0] != (int64_t) w.parts.size() ||
++                    prefix.ne[1] != (n_rows + ple_block_rows - 1) / ple_block_rows || prefix.ne[2] != 1) {
++                bad("the PLE index does not fit the table");
++            }
++            int64_t dim  = 0;
++            int32_t file = -1;
++            for (const part & p : w.parts) {
++                if (p.kind == PART_ZERO) {
++                    continue;
++                }
++                const tensor & codes = tensors[p.codes];
++                const int64_t d = p.kind == PART_DENSE || p.kind == PART_MEAN ? codes.ne[0] : (p.signs_in >= 0 ? tensors[p.signs_in].ne[0] : 0);
++                if (dim == 0) {
++                    dim = d;
++                }
++                if (d != dim || !is_pow2(dim)) {
++                    bad("the PLE buckets do not share one power-of-two width");
++                }
++                if (p.kind == PART_MEAN) {
++                    if (!is_float(codes) || (codes.flags & TENSOR_NO_LOAD) || codes.n_elements() != dim) {
++                        bad("a PLE mean bucket has the wrong shape");
++                    }
++                    continue;
++                }
++                if (!(codes.flags & TENSOR_NO_LOAD) || codes.file < 0 || (file >= 0 && codes.file != file) || codes.ne[2] != 1) {
++                    bad("the PLE buckets are not rows of one table file");
++                }
++                file = codes.file;
++                if (p.kind == PART_DENSE) {
++                    if (codes.type != GGML_TYPE_BF16) {
++                        bad("a 16-bit PLE bucket is not bfloat16");
++                    }
++                } else if (p.kind <= PART_LM && p.kind != PART_HT) {
++                    const tensor * signs = loaded(p.signs_in);
++                    if (!signs || !is_sign(*signs) || signs->n_elements() != dim) {
++                        bad("a PLE bucket has no signs of its width");
++                    }
++                    check_packed(p, codes, dim, 2);
++                } else {
++                    bad("a PLE bucket has an unsupported format");
++                }
++            }
++            continue;
++        }
++
++        if (w.kind == WEIGHT_EMBD) {
++            const tensor * perm = loaded(w.row_perm);
++            if (!perm || perm->type != GGML_TYPE_I32 || perm->n_elements() != perm->ne[0]) {
++                bad("an embedding needs the row of each token");
++            }
++            int64_t n = 0, n_rows = 0;
++            bool any_dense = false;
++            for (const part & p : w.parts) {
++                const tensor * codes = loaded(p.codes);
++                if (p.kind == PART_DENSE) {
++                    if (!is_float(*codes) || codes->ne[2] != 1 || p.signs_in >= 0) {
++                        bad("a 16-bit embedding bucket has the wrong shape");
++                    }
++                    n = n ? n : codes->ne[0];
++                    any_dense = true;
++                    if (codes->ne[0] != n) {
++                        bad("the embedding buckets differ in width");
++                    }
++                } else if (p.kind <= PART_LM) {
++                    const tensor * signs  = loaded(p.signs_in);
++                    const tensor * scales = loaded(p.scales);
++                    if (!signs || !is_sign(*signs) || signs->n_elements() != signs->ne[0]) {
++                        bad("an embedding bucket has no signs");
++                    }
++                    n = n ? n : signs->ne[0];
++                    if (signs->ne[0] != n) {
++                        bad("the embedding buckets differ in width");
++                    }
++                    check_packed(p, *codes, n, 0);
++                    if (codes->ne[2] != 1 || !is_float(*scales) || scales->n_elements() != codes->ne[1]) {
++                        bad("an embedding bucket has scales of the wrong shape");
++                    }
++                } else {
++                    bad("an embedding bucket has an unsupported format");
++                }
++                n_rows += codes->ne[1];
++            }
++            if (any_dense ? !is_pow2(n) : ggml_lamq_rot_paley(n) == 0) {
++                bad("no Hadamard construction for the embedding's width");
++            }
++            if (perm->file == -1) {
++                for (int64_t i = 0; i < perm->ne[0]; ++i) {
++                    const int32_t row = inline_data[perm->offset + i];
++                    if (row < 0 || row >= n_rows) {
++                        bad("a token is outside the embedding's rows");
++                    }
++                }
++            }
++            continue;
++        }
++
++        // dense matrices and experts: every part has rows of the same n weights
++        const bool experts = w.kind == WEIGHT_EXPERTS;
++        int64_t n = 0, n_expert = 0;
++        std::map<int32_t, int64_t> group_rows;
++        for (const part & p : w.parts) {
++            const tensor * codes = loaded(p.codes);
++            const int64_t m     = codes->ne[1];
++            const int64_t slots = codes->ne[2];
++            int64_t n_p = 0;
++            if (codes->ne[3] != 1 || (!experts && slots != 1)) {
++                bad("a part's codes have too many dimensions");
++            }
++
++            const tensor * signs_in  = loaded(p.signs_in);
++            const tensor * signs_out = loaded(p.signs_out);
++            const tensor * slot_map  = loaded(p.slot_map);
++
++            if (p.kind == PART_DENSE) {
++                if (!is_float(*codes) || p.scales >= 0 || p.table >= 0) {
++                    bad("a dense part is not a float matrix");
++                }
++                n_p = codes->ne[0];
++            } else if (p.kind == PART_NVFP4R) {
++                const tensor * bs    = loaded(p.scales);
++                const tensor * outer = loaded(p.table);
++                n_p = 2 * codes->ne[0];
++                if (codes->type != GGML_TYPE_I8 || bs->type != GGML_TYPE_I8 || outer->type != GGML_TYPE_F32 || n_p % 16 != 0 ||
++                        bs->ne[0] != n_p / 16 || bs->ne[1] != m || bs->ne[2] != slots || outer->n_elements() != slots || outer->ne[0] != slots ||
++                        signs_in->ne[0] != 16) {
++                    bad("an nvfp4r part has tensors of the wrong shape");
++                }
++            } else if (p.kind <= PART_LM) {
++                const tensor * scales = loaded(p.scales);
++                // the width is that of the input signs; without any, what the codes hold
++                const tensor * s = signs_in ? signs_in : loaded(w.signs_in);
++                n_p = s ? s->ne[0] : (int64_t) (codes->ne[0] * ggml_type_size(codes->type) * 8 / p.fmt.k);
++                if (n && s && s->ne[0] != n && n % s->ne[0] == 0) {
++                    n_p = n; // block signs
++                }
++                check_packed(p, *codes, n_p, 0);
++                if (!is_float(*scales) || scales->ne[0] != m || scales->ne[1] != slots || scales->ne[2] != 1) {
++                    bad("a part's scales do not fit its codes");
++                }
++            } else {
++                bad("a part has a format that only a PLE table can have");
++            }
++            n = n ? n : n_p;
++            if (n_p != n) {
++                bad("the parts differ in the number of weights a row");
++            }
++
++            if (signs_in && (!is_sign(*signs_in) || n % signs_in->ne[0] != 0 || ggml_lamq_rot_paley(signs_in->ne[0]) == 0 ||
++                        signs_in->ne[1] != slots || signs_in->ne[2] != 1)) {
++                bad("a part's input signs do not fit its codes");
++            }
++            if (signs_out && (!experts || !is_sign(*signs_out) || m % signs_out->ne[0] != 0 || ggml_lamq_rot_paley(signs_out->ne[0]) == 0 ||
++                        signs_out->ne[1] != slots || signs_out->ne[2] != 1)) {
++                bad("a part's output signs do not fit its codes");
++            }
++            if (slot_map) {
++                if (!experts || slot_map->type != GGML_TYPE_I32 || slot_map->file != -1 || slot_map->ne[0] != 1 || slot_map->n_elements() != slot_map->ne[1]) {
++                    bad("a part's slot map has the wrong shape");
++                }
++                n_expert = n_expert ? n_expert : slot_map->ne[1];
++                if (slot_map->ne[1] != n_expert) {
++                    bad("the slot maps differ in the number of experts");
++                }
++                for (int64_t e = 0; e < n_expert; ++e) {
++                    const int32_t slot = inline_data[slot_map->offset + e];
++                    if (slot < -1 || slot >= slots) {
++                        bad("a slot map points outside its slab");
++                    }
++                }
++            }
++            if (experts && p.kind >= PART_DENSE && (!signs_in || !slot_map)) {
++                bad("a dense expert part needs its own input signs and a slot map");
++            }
++            if (!experts && p.kind == PART_DENSE && w.signs_in >= 0) {
++                bad("a dense part cannot share the input signs of packed parts");
++            }
++
++            if (experts) {
++                const auto it = group_rows.emplace(p.group, m).first;
++                if (it->second != m) {
++                    bad("the parts of a row group differ in rows");
++                }
++            } else {
++                group_rows[0] += m;
++            }
++        }
++        int64_t m = 0;
++        for (const auto & [_, rows] : group_rows) {
++            m += rows;
++        }
++
++        const tensor * signs_in  = loaded(w.signs_in);
++        const tensor * signs_out = loaded(w.signs_out);
++        const tensor * row_scale = loaded(w.row_scale);
++        const tensor * lora_a    = loaded(w.lora_a);
++        const tensor * lora_b    = loaded(w.lora_b);
++        const tensor * row_perm  = loaded(w.row_perm);
++        const tensor * col_perm  = loaded(w.col_perm);
++
++        if (signs_in && (!is_sign(*signs_in) || n % signs_in->ne[0] != 0 || ggml_lamq_rot_paley(signs_in->ne[0]) == 0 || signs_in->n_elements() != signs_in->ne[0])) {
++            bad("the input signs do not fit the matrix");
++        }
++        if (signs_out && (!is_sign(*signs_out) || m % signs_out->ne[0] != 0 || ggml_lamq_rot_paley(signs_out->ne[0]) == 0 || signs_out->n_elements() != signs_out->ne[0])) {
++            bad("the output signs do not fit the matrix");
++        }
++        if (row_scale && (!is_float(*row_scale) || row_scale->n_elements() != m || row_scale->ne[0] != m)) {
++            bad("the row scale does not fit the matrix");
++        }
++        if ((lora_a == nullptr) != (lora_b == nullptr)) {
++            bad("half an adapter");
++        }
++        if (lora_a && (!is_float(*lora_a) || !is_float(*lora_b) || lora_a->ne[0] != n || lora_b->ne[1] != m || lora_a->ne[1] != lora_b->ne[0] ||
++                    lora_a->ne[2] != 1 || lora_b->ne[2] != 1)) {
++            bad("the adapter does not fit the matrix");
++        }
++        if (experts && (lora_a || row_perm || col_perm)) {
++            bad("experts have an adapter or an order");
++        }
++        const auto check_perm = [&](const tensor * perm, int64_t limit, int64_t count) {
++            if (perm->type != GGML_TYPE_I32 || perm->n_elements() != perm->ne[0] || (count > 0 && perm->ne[0] != count)) {
++                bad("an order has the wrong shape");
++            }
++            if (perm->file == -1) {
++                for (int64_t i = 0; i < perm->ne[0]; ++i) {
++                    const int32_t v = inline_data[perm->offset + i];
++                    if (v < 0 || v >= limit) {
++                        bad("an order points outside the matrix");
++                    }
++                }
++            }
++        };
++        if (row_perm) {
++            check_perm(row_perm, m, 0);
++        }
++        if (col_perm) {
++            check_perm(col_perm, n, n);
++        }
++    }
++}
++
++// E2M1 values and the E4M3 block scales of NVFP4, as LAMQ decodes them (format_metadata.py)
++static const float k_lamq_e2m1[16] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f, -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f };
++
++static float lamq_e4m3(uint8_t v) {
++    const int sign = v >> 7;
++    const int e    = (v >> 3) & 0xF;
++    const int m    = v & 0x7;
++    if (e == 15 && m == 7) {
++        return 0.0f; // the NaN code reads as 0
++    }
++    const float mag = e == 0 ? ldexpf((float) m / 8.0f, -6) : ldexpf(1.0f + (float) m / 8.0f, e - 7);
++    return sign ? -mag : mag;
++}
++
++void llama_lamq_index::load_ple(llama_lamq_ple & ple, const weight & src, ggml_tensor * handle, bool no_alloc) const {
++    if (ple.handle) {
++        throw std::runtime_error("lamq: more than one PLE table");
++    }
++    const tensor & ids    = tensors[ple_bucket_ids];
++    const tensor & prefix = tensors[ple_block_prefix];
++
++    ple.handle     = handle;
++    ple.n_rows     = ids.ne[0];
++    ple.block_rows = ple_block_rows;
++
++    const auto read_f32 = [&](int32_t it) {
++        const tensor & t = tensors[it];
++        std::vector<uint8_t> raw(t.n_bytes());
++        const std::string path = dir + "/" + files[t.file];
++        FILE * fp = fopen(path.c_str(), "rb");
++        const bool ok = fp && fseeko(fp, (off_t) t.offset, SEEK_SET) == 0 && fread(raw.data(), 1, raw.size(), fp) == raw.size();
++        if (fp) {
++            fclose(fp);
++        }
++        if (!ok) {
++            throw std::runtime_error(format("lamq: cannot read tensor %s from %s", t.name.c_str(), path.c_str()));
++        }
++        std::vector<float> res(t.n_elements());
++        for (size_t i = 0; i < res.size(); ++i) {
++            switch (t.type) {
++                case GGML_TYPE_F32:  memcpy(&res[i], raw.data() + 4 * i, 4); break;
++                case GGML_TYPE_F16:  { ggml_fp16_t v; memcpy(&v, raw.data() + 2 * i, 2); res[i] = ggml_fp16_to_fp32(v); } break;
++                case GGML_TYPE_BF16: { uint16_t v; memcpy(&v, raw.data() + 2 * i, 2); res[i] = lamq_bf16_to_f32(v); } break;
++                case GGML_TYPE_I8:   res[i] = (float) (int8_t) raw[i]; break;
++                default: throw std::runtime_error(format("lamq: tensor %s is not a float or sign tensor", t.name.c_str()));
++            }
++        }
++        return res;
++    };
++
++    int32_t file_table = -1;
++    for (const part & p : src.parts) {
++        llama_lamq_ple::bucket b;
++        b.kind = p.kind;
++        b.fmt  = p.fmt;
++        if (p.kind == PART_MEAN) {
++            ple.dim = tensors[p.codes].ne[0];
++            if (!no_alloc) {
++                b.mean = read_f32(p.codes);
++            }
++        } else if (p.kind != PART_ZERO) {
++            const tensor & codes = tensors[p.codes];
++            file_table  = codes.file;
++            b.n_rows    = codes.ne[1];
++            b.offset    = codes.offset;
++            b.row_bytes = codes.ne[0] * (int64_t) ggml_type_size(codes.type);
++            if (p.kind == PART_DENSE) {
++                ple.dim = codes.ne[0];
++            } else {
++                ple.dim = tensors[p.signs_in].ne[0];
++                if (!no_alloc) {
++                    b.table = read_f32(p.table);
++                    b.signs = read_f32(p.signs_in);
++                }
++            }
++        }
++        ple.buckets.push_back(std::move(b));
++    }
++    if (ple.dim == 0) {
++        throw std::runtime_error("lamq: the PLE table has only zero buckets");
++    }
++    if (no_alloc) {
++        return;
++    }
++
++#ifdef _WIN32
++    throw std::runtime_error("lamq: the PLE table reader is not implemented on this platform");
++#else
++    auto io = std::make_shared<llama_lamq_ple::files>();
++    const std::string path_index = dir + "/" + files[ids.file];
++    io->fd_index = open(path_index.c_str(), O_RDONLY);
++    if (io->fd_index < 0) {
++        throw std::runtime_error(format("lamq: cannot open %s: %s", path_index.c_str(), strerror(errno)));
++    }
++    // mapped, not read: the index of the released table is 163 MB and only the pages of the rows in use are touched
++    io->map_size = (size_t) file_sizes[ids.file];
++    io->map      = mmap(nullptr, io->map_size, PROT_READ, MAP_SHARED, io->fd_index, 0);
++    if (io->map == MAP_FAILED) {
++        io->map = nullptr;
++        throw std::runtime_error(format("lamq: cannot map %s: %s", path_index.c_str(), strerror(errno)));
++    }
++    io->bucket_ids   = (const uint8_t *) io->map + ids.offset;
++    io->block_prefix = (const uint8_t *) io->map + prefix.offset;
++
++    if (file_table >= 0) {
++        io->path_table = dir + "/" + files[file_table];
++        io->fd_table   = open(io->path_table.c_str(), O_RDONLY);
++        if (io->fd_table < 0) {
++            throw std::runtime_error(format("lamq: cannot open %s: %s", io->path_table.c_str(), strerror(errno)));
++        }
++    }
++    ple.io = std::move(io);
++#endif
++
++    LLAMA_LOG_INFO("%s: PLE table: %" PRId64 " rows of %" PRId64 " in %zu buckets, read from the pack row by row\n", __func__,
++            ple.n_rows, ple.dim, ple.buckets.size());
++}
++
+ void llama_lamq_index::load_tensors(llama_lamq & lamq, bool no_alloc, std::vector<ctx_bufs> & owned) {
++    if (!no_alloc) {
++        check_files();
++    }
++
+     struct dev_tensors {
+         ggml_context_ptr ctx;
+-        std::map<int32_t, ggml_tensor *> made; // by index in `tensors`
+-        std::vector<std::pair<ggml_tensor *, std::vector<float>>> host; // tensors with data made here
++        std::map<int32_t, ggml_tensor *> made;                  // by index in `tensors`
++        std::map<std::pair<int32_t, int>, ggml_tensor *> derived; // made here from the tensor: 0 nvfp4r as floats, 1 slot map without -1
++        std::vector<std::pair<ggml_tensor *, std::vector<uint8_t>>> host; // tensors with data made here
+     };
+     std::map<ggml_backend_buffer_type_t, dev_tensors> devs;
+ 
+@@ -474,7 +1148,7 @@ void llama_lamq_index::load_tensors(llama_lamq & lamq, bool no_alloc, std::vecto
+         dev_tensors & d = devs[buft];
+         if (!d.ctx) {
+             ggml_init_params params = {
+-                /*.mem_size   =*/ ggml_tensor_overhead() * (tensors.size() + 8),
++                /*.mem_size   =*/ ggml_tensor_overhead() * (2 * tensors.size() + 8),
+                 /*.mem_buffer =*/ NULL,
+                 /*.no_alloc   =*/ true,
+             };
+@@ -486,6 +1160,11 @@ void llama_lamq_index::load_tensors(llama_lamq & lamq, bool no_alloc, std::vecto
+         return d;
+     };
+ 
++    // the type a tensor is loaded as
++    const auto loaded_type = [](const tensor & src) {
++        return src.type == GGML_TYPE_BF16 ? GGML_TYPE_F32 : src.type;
++    };
++
+     const auto get = [&](ggml_backend_buffer_type_t buft, int32_t it) -> ggml_tensor * {
+         if (it < 0) {
+             return nullptr;
+@@ -496,7 +1175,7 @@ void llama_lamq_index::load_tensors(llama_lamq & lamq, bool no_alloc, std::vecto
+             return found->second;
+         }
+         const tensor & src = tensors[it];
+-        ggml_tensor * t = ggml_new_tensor(d.ctx.get(), src.type, 4, src.ne);
++        ggml_tensor * t = ggml_new_tensor(d.ctx.get(), loaded_type(src), 4, src.ne);
+         ggml_set_name(t, ("lamq." + src.name).c_str());
+         return d.made[it] = t;
+     };
+@@ -514,9 +1193,9 @@ void llama_lamq_index::load_tensors(llama_lamq & lamq, bool no_alloc, std::vecto
+         }
+     } close_files { fps };
+ 
+-    const auto read = [&](int32_t it) {
++    const auto read_raw = [&](int32_t it) {
+         const tensor & src = tensors[it];
+-        const size_t nbytes = ggml_type_size(src.type) * src.ne[0] * src.ne[1] * src.ne[2] * src.ne[3];
++        const size_t nbytes = (size_t) src.n_bytes();
+         std::vector<uint8_t> data(nbytes);
+         if (src.file == -1) {
+             memcpy(data.data(), inline_data.data() + src.offset, nbytes);
+@@ -537,11 +1216,36 @@ void llama_lamq_index::load_tensors(llama_lamq & lamq, bool no_alloc, std::vecto
+         return data;
+     };
+ 
++    // the bytes of a tensor as it is loaded: bfloat16 as float32, sign bits as +-1
++    const auto read = [&](int32_t it) {
++        const tensor & src = tensors[it];
++        std::vector<uint8_t> raw = read_raw(it);
++        if (src.flags & TENSOR_SIGN_BITS) {
++            std::vector<uint8_t> res(raw.size() * 8);
++            for (size_t i = 0; i < res.size(); ++i) {
++                res[i] = (uint8_t) (int8_t) ((raw[i / 8] >> (i % 8)) & 1 ? 1 : -1);
++            }
++            return res;
++        }
++        if (src.type == GGML_TYPE_BF16) {
++            std::vector<uint8_t> res(raw.size() * 2);
++            for (size_t i = 0; i < raw.size() / 2; ++i) {
++                uint16_t v;
++                memcpy(&v, raw.data() + 2 * i, sizeof(v));
++                const float f = lamq_bf16_to_f32(v);
++                memcpy(res.data() + 4 * i, &f, sizeof(f));
++            }
++            return res;
++        }
++        return raw;
++    };
++
+     const auto read_f32 = [&](int32_t it) {
+         const tensor & src = tensors[it];
+         const std::vector<uint8_t> raw = read(it);
+-        std::vector<float> res(raw.size() / ggml_type_size(src.type));
+-        switch (src.type) {
++        const ggml_type type = loaded_type(src);
++        std::vector<float> res(raw.size() / ggml_type_size(type));
++        switch (type) {
+             case GGML_TYPE_F32: memcpy(res.data(), raw.data(), raw.size()); break;
+             case GGML_TYPE_F16: ggml_fp16_to_fp32_row((const ggml_fp16_t *) raw.data(), res.data(), res.size()); break;
+             case GGML_TYPE_I8:
+@@ -555,50 +1259,110 @@ void llama_lamq_index::load_tensors(llama_lamq & lamq, bool no_alloc, std::vecto
+         return res;
+     };
+ 
++    const auto host_tensor = [&](dev_tensors & d, ggml_type type, const int64_t * ne, const std::string & name) {
++        ggml_tensor * t = ggml_new_tensor(d.ctx.get(), type, 4, ne);
++        ggml_set_name(t, name.c_str());
++        return t;
++    };
++
++    // an nvfp4r part as the float matrix LAMQ's decode_nvfp4 gives: [n, m, slots]
++    const auto nvfp4r_dense = [&](ggml_backend_buffer_type_t buft, const part & p) -> ggml_tensor * {
++        dev_tensors & d = ctx_of(buft);
++        const auto key = std::make_pair(p.codes, 0);
++        const auto found = d.derived.find(key);
++        if (found != d.derived.end()) {
++            return found->second;
++        }
++        const tensor & codes = tensors[p.codes];
++        const int64_t n = 2 * codes.ne[0], m = codes.ne[1], slots = codes.ne[2];
++        const int64_t ne[4] = { n, m, slots, 1 };
++        ggml_tensor * t = host_tensor(d, GGML_TYPE_F32, ne, "lamq." + codes.name + ".dense");
++        if (!no_alloc) {
++            const std::vector<uint8_t> c  = read_raw(p.codes);
++            const std::vector<uint8_t> bs = read_raw(p.scales);
++            const std::vector<float> outer = read_f32(p.table);
++            std::vector<uint8_t> data((size_t) (n * m * slots) * sizeof(float));
++            float * W = (float *) data.data();
++            for (int64_t s = 0; s < slots; ++s) {
++                for (int64_t r = 0; r < m; ++r) {
++                    const size_t row = (size_t) (s * m + r);
++                    for (int64_t j = 0; j < n; ++j) {
++                        const uint8_t byte = c[row * (n / 2) + j / 2];
++                        const float v = k_lamq_e2m1[(j & 1) ? byte >> 4 : byte & 0xF];
++                        W[row * n + j] = v * lamq_e4m3(bs[row * (n / 16) + j / 16]) * outer[s];
++                    }
++                }
++            }
++            d.host.emplace_back(t, std::move(data));
++        }
++        return d.derived[key] = t;
++    };
++
++    const auto slot_map0 = [&](ggml_backend_buffer_type_t buft, int32_t it) -> ggml_tensor * {
++        dev_tensors & d = ctx_of(buft);
++        const auto key = std::make_pair(it, 1);
++        const auto found = d.derived.find(key);
++        if (found != d.derived.end()) {
++            return found->second;
++        }
++        const tensor & src = tensors[it];
++        ggml_tensor * t = host_tensor(d, GGML_TYPE_I32, src.ne, "lamq." + src.name + ".0");
++        if (!no_alloc) {
++            std::vector<uint8_t> data = read_raw(it);
++            int32_t * v = (int32_t *) data.data();
++            for (int64_t i = 0; i < src.n_elements(); ++i) {
++                v[i] = std::max(v[i], 0);
++            }
++            d.host.emplace_back(t, std::move(data));
++        }
++        return d.derived[key] = t;
++    };
++
+     size_t n_parts = 0;
+     for (const handle & h : handles) {
+         const weight & src = weights[h.weight];
+ 
++        if (src.kind == WEIGHT_PLE) {
++            load_ple(lamq.ple, src, h.tensor, no_alloc);
++            n_parts += src.parts.size();
++            continue;
++        }
++
+         if (src.kind == WEIGHT_EMBD) {
+             llama_lamq_embd & embd = lamq.embd;
+             if (embd.handle) {
+                 throw std::runtime_error("lamq: more than one packed embedding");
+             }
+-            if (src.row_perm < 0 || src.parts[0].signs_in < 0) {
+-                throw std::runtime_error(format("lamq: embedding %s needs a row order and signs", src.name.c_str()));
+-            }
+             embd.handle = h.tensor;
+-            embd.n_embd = tensors[src.parts[0].signs_in].ne[0];
+-            if (ggml_lamq_rot_paley(embd.n_embd) == 0) {
+-                throw std::runtime_error(format("lamq: no Hadamard construction for an embedding of width %" PRId64, embd.n_embd));
++            for (const part & p : src.parts) {
++                embd.n_embd    = p.kind == PART_DENSE ? tensors[p.codes].ne[0] : tensors[p.signs_in].ne[0];
++                embd.host_rot |= p.kind == PART_DENSE;
+             }
+ 
+             dev_tensors & d = ctx_of(h.buft);
+-            embd.signs = ggml_new_tensor_2d(d.ctx.get(), GGML_TYPE_F32, embd.n_embd, src.parts.size());
+-            ggml_set_name(embd.signs, ("lamq." + src.name + ".signs").c_str());
++            if (!embd.host_rot) {
++                embd.signs = ggml_new_tensor_2d(d.ctx.get(), GGML_TYPE_F32, embd.n_embd, src.parts.size());
++                ggml_set_name(embd.signs, ("lamq." + src.name + ".signs").c_str());
++            }
+ 
+             std::vector<float> signs;
+             for (const part & p : src.parts) {
+-                const tensor & codes = tensors[p.codes];
+-                const size_t row_size = ggml_lamq_row_size(p.fmt, embd.n_embd);
+-
+-                if (p.signs_in < 0 || tensors[p.signs_in].ne[0] != embd.n_embd ||
+-                        (size_t) codes.ne[0] * ggml_type_size(codes.type) != row_size ||
+-                        tensors[p.scales].ne[0] != codes.ne[1] ||
+-                        tensors[p.table].ne[0] != p.fmt.g || tensors[p.table].ne[1] != (1 << p.fmt.log2_K)) {
+-                    throw std::runtime_error(format("lamq: embedding %s has a bucket of the wrong shape", src.name.c_str()));
+-                }
+-
+                 llama_lamq_embd::bucket b;
+                 b.fmt    = p.fmt;
+-                b.n_rows = codes.ne[1];
+-                if (!no_alloc) {
++                b.n_rows = tensors[p.codes].ne[1];
++                if (!no_alloc && p.kind == PART_DENSE) {
++                    b.dense = read_f32(p.codes);
++                } else if (!no_alloc) {
+                     b.codes  = read(p.codes);
+                     b.scales = read_f32(p.scales);
+                     b.table  = read_f32(p.table);
+ 
+                     const std::vector<float> s = read_f32(p.signs_in);
+-                    signs.insert(signs.end(), s.begin(), s.begin() + embd.n_embd);
++                    if (embd.host_rot) {
++                        b.signs = s;
++                    } else {
++                        signs.insert(signs.end(), s.begin(), s.begin() + embd.n_embd);
++                    }
+                 }
+                 embd.buckets.push_back(std::move(b));
+             }
+@@ -616,7 +1380,11 @@ void llama_lamq_index::load_tensors(llama_lamq & lamq, bool no_alloc, std::vecto
+                         throw std::runtime_error(format("lamq: embedding %s has a token outside its rows", src.name.c_str()));
+                     }
+                 }
+-                d.host.emplace_back(embd.signs, std::move(signs));
++                if (embd.signs) {
++                    std::vector<uint8_t> data(signs.size() * sizeof(float));
++                    memcpy(data.data(), signs.data(), data.size());
++                    d.host.emplace_back(embd.signs, std::move(data));
++                }
+             }
+             n_parts += src.parts.size();
+             continue;
+@@ -629,24 +1397,28 @@ void llama_lamq_index::load_tensors(llama_lamq & lamq, bool no_alloc, std::vecto
+         w.lora_a    = get(h.buft, src.lora_a);
+         w.lora_b    = get(h.buft, src.lora_b);
+         w.row_perm  = get(h.buft, src.row_perm);
++        w.col_perm  = get(h.buft, src.col_perm);
+         for (const part & p : src.parts) {
+             llama_lamq_part lp;
+-            lp.fmt       = p.fmt;
+-            lp.codes     = get(h.buft, p.codes);
+-            lp.scales    = get(h.buft, p.scales);
+-            lp.table     = get(h.buft, p.table);
++            lp.fmt = p.fmt;
++            if (p.kind == PART_DENSE) {
++                lp.dense = get(h.buft, p.codes);
++            } else if (p.kind == PART_NVFP4R) {
++                lp.dense = nvfp4r_dense(h.buft, p);
++            } else {
++                lp.codes  = get(h.buft, p.codes);
++                lp.scales = get(h.buft, p.scales);
++                lp.table  = get(h.buft, p.table);
++            }
+             lp.signs_in  = get(h.buft, p.signs_in);
+             lp.signs_out = get(h.buft, p.signs_out);
+             lp.slot_map  = get(h.buft, p.slot_map);
+             lp.group     = p.group;
+-            if (src.kind == WEIGHT_DENSE && (lp.slot_map || lp.signs_out || lp.codes->ne[2] != 1)) {
+-                throw std::runtime_error(format("lamq: dense weight %s has an expert part", src.name.c_str()));
++            if (lp.dense && lp.slot_map) {
++                lp.slot_map0 = slot_map0(h.buft, p.slot_map);
+             }
+             w.parts.push_back(lp);
+         }
+-        if (src.kind == WEIGHT_EXPERTS && (w.lora_a || w.lora_b || w.row_perm)) {
+-            throw std::runtime_error(format("lamq: experts %s have an adapter or a row order", src.name.c_str()));
+-        }
+         n_parts += w.parts.size();
+         lamq.weights[h.tensor] = std::move(w);
+     }
+@@ -654,6 +1426,9 @@ void llama_lamq_index::load_tensors(llama_lamq & lamq, bool no_alloc, std::vecto
+     // buffers and data
+     for (auto & [buft, d] : devs) {
+         std::vector<ggml_backend_buffer_ptr> bufs;
++        if (ggml_get_first_tensor(d.ctx.get()) == nullptr) {
++            continue;
++        }
+         if (no_alloc) {
+             ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, 0); // dummy buffer, as for the GGUF weights
+             if (!buf) {
+@@ -679,8 +1454,8 @@ void llama_lamq_index::load_tensors(llama_lamq & lamq, bool no_alloc, std::vecto
+                 ggml_backend_tensor_set(t, data.data(), 0, data.size());
+             }
+             for (const auto & [t, data] : d.host) {
+-                GGML_ASSERT(data.size() * sizeof(float) == ggml_nbytes(t));
+-                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
++                GGML_ASSERT(data.size() == ggml_nbytes(t));
++                ggml_backend_tensor_set(t, data.data(), 0, data.size());
+             }
+ 
+             LLAMA_LOG_INFO("%s: %12s LAMQ buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf) / 1024.0 / 1024.0);
+@@ -689,5 +1464,5 @@ void llama_lamq_index::load_tensors(llama_lamq & lamq, bool no_alloc, std::vecto
+     }
+ 
+     LLAMA_LOG_INFO("%s: %zu packed weight(s) in %zu part(s)%s\n", __func__,
+-            lamq.weights.size() + (lamq.embd.handle ? 1 : 0), n_parts, no_alloc ? " (no data)" : "");
++            lamq.weights.size() + (lamq.embd.handle ? 1 : 0) + (lamq.ple.handle ? 1 : 0), n_parts, no_alloc ? " (no data)" : "");
+ }
+diff --git a/src/llama-lamq.h b/src/llama-lamq.h
+index 322bdcc..66007cf 100644
+--- a/src/llama-lamq.h
++++ b/src/llama-lamq.h
+@@ -30,6 +30,10 @@ struct llama_lamq_part {
+     ggml_tensor * scales = nullptr; // [m] or [m, n_slots]
+     ggml_tensor * table  = nullptr; // [g, K]
+ 
++    // in place of codes, scales and table: these rows as an ordinary float matrix [n, m] or [n, m, n_slots]
++    // (16-bit buckets, and nvfp4r, which the loader decodes); it reads the activation its signs_in give
++    ggml_tensor * dense = nullptr;
++
+     // input signs of these rows, in place of the weight's: [block], or [block, n_slots] for experts
+     ggml_tensor * signs_in = nullptr;
+ 
+@@ -37,6 +41,7 @@ struct llama_lamq_part {
+     ggml_tensor * signs_out = nullptr; // [m, n_slots], in place of the weight's
+     ggml_tensor * slot_map  = nullptr; // i32 [1, n_expert]: the slot of an expert in this part, -1 if it has none.
+                                        // nullptr: the ids are slots
++    ggml_tensor * slot_map0 = nullptr; // dense experts: slot_map with 0 in place of -1 (their activation is zero)
+     int32_t       group     = 0;       // the row group these rows belong to: the parts of a group are added,
+                                        // the groups follow each other (0, 1, ...) in the rows of an expert
+ };
+@@ -52,6 +57,7 @@ struct llama_lamq_weight {
+     ggml_tensor * lora_a    = nullptr; // [n, r]
+     ggml_tensor * lora_b    = nullptr; // [r, m]
+     ggml_tensor * row_perm  = nullptr; // i32 [m']: row i of the result is row row_perm[i] of the parts (dense only)
++    ggml_tensor * col_perm  = nullptr; // i32 [n]: the matrix reads x[col_perm[j]] as its input j (dense only)
+ };
+ 
+ // a token embedding whose rows are decoded on the host, one per token
+@@ -62,6 +68,8 @@ struct llama_lamq_embd {
+         std::vector<uint8_t> codes;  // n_rows packed rows
+         std::vector<float>   scales; // [n_rows]
+         std::vector<float>   table;  // [K * g]
++        std::vector<float>   dense;  // in place of the three: n_rows plain rows, not rotated
++        std::vector<float>   signs;  // host_rot: [n_embd], empty for a dense bucket
+     };
+ 
+     const ggml_tensor * handle = nullptr;
+@@ -71,17 +79,66 @@ struct llama_lamq_embd {
+     std::vector<int32_t> row_of_token; // the row of a token, counted through the buckets
+     ggml_tensor *        signs = nullptr; // [n_embd, n_buckets] f32: a decoded row is rotated back with these
+ 
+-    // rows [n_embd, n_tokens]: the decoded rows, still rotated; bucket_ids [n_tokens]: the bucket of each
++    // the rows are rotated back on the host and the graph takes them as they are: set when a bucket is dense
++    // (Qwen4's 16-bit bucket), which needs a power of two as n_embd
++    bool host_rot = false;
++
++    // rows [n_embd, n_tokens]: the decoded rows, still rotated unless host_rot; bucket_ids [n_tokens]: the bucket of each
+     void decode(const int32_t * tokens, int64_t n_tokens, float * rows, int32_t * bucket_ids) const;
+ };
+ 
++// Qwen4's PLE n-gram table: rows of `dim` values in buckets of one format each, read from the pack one row at a
++// time (the table of the released packs is 6.7 GB). bucket_ids says which bucket a row is in; its place there is
++// block_prefix[block][bucket] plus the number of earlier rows of the same block that are in that bucket.
++struct llama_lamq_ple {
++    struct bucket {
++        int32_t              kind = 0;      // llama_lamq_index::part_kind: RTR, LM, DENSE (bfloat16 rows), MEAN or ZERO
++        ggml_lamq_format     fmt  = {};     // RTR, LM
++        int64_t              n_rows    = 0;
++        int64_t              offset    = 0; // of the bucket in the table file
++        int64_t              row_bytes = 0; // RTR, LM: the codes and then a float16 scale
++        std::vector<float>   table;         // RTR, LM: [K * g]
++        std::vector<float>   signs;         // RTR, LM: [dim]
++        std::vector<float>   mean;          // MEAN: [dim]
++    };
++
++    const ggml_tensor * handle = nullptr;
++    int64_t             dim    = 0;
++    int64_t             n_rows = 0;
++    int64_t             block_rows = 0;
++
++    std::vector<bucket> buckets;
++
++    // the index file, mapped; the table file, read with pread
++    struct files;
++    std::shared_ptr<files> io;
++
++    // out [dim, n]: the rows `rows`, as the model reads them
++    void lookup(const int32_t * rows, int64_t n, float * out) const;
++};
++
++// The row of the PLE table for each head of a token: ctx[0] is the token, ctx[1..] the tokens before it (already
++// replaced by the EOS token where the n-gram is cut). LAMQ hashes as the original model does, in signed 64-bit
++// arithmetic with a floored remainder; llama.cpp's own PLE input hashes unsigned. The two agree while the mixed
++// value stays below 2^63.
++void llama_lamq_ple_hash(
++        const int64_t  * ctx,
++        int64_t          n_gram,
++        int64_t          heads_per_gram,
++        const uint64_t * multipliers,
++        const uint32_t * head_vocab_sizes,
++        const uint32_t * head_offsets,
++        bool             signed_mod,
++        int32_t        * rows);
++
+ struct llama_lamq {
+     std::unordered_map<const ggml_tensor *, llama_lamq_weight> weights; // handle -> packed weight
+ 
+     llama_lamq_embd embd;
++    llama_lamq_ple  ple;
+ 
+     bool empty() const {
+-        return weights.empty() && embd.handle == nullptr;
++        return weights.empty() && embd.handle == nullptr && ple.handle == nullptr;
+     }
+ 
+     const llama_lamq_weight * find(const ggml_tensor * w) const {
+@@ -120,30 +177,57 @@ ggml_tensor * llama_lamq_build_embd(
+ //   lamq.pack_dir            str    the pack directory, relative to the GGUF ("." by default);
+ //                                   the environment variable LLAMA_LAMQ_PACK_DIR replaces it
+ //   lamq.files               [str]  the pack files that are read
++//   lamq.file_sizes          [i64]  their sizes; a file of another size is not the one the index was made for
+ //   lamq.inline              [i32]  small tensors the converter derived (slot maps, row orders)
+ //
+ //   one entry per raw tensor:
+ //   lamq.tensor.names        [str]
+ //   lamq.tensor.file         [i32]  index in lamq.files, -1: the data is in lamq.inline
+ //   lamq.tensor.offset       [i64]  byte offset in the file, or first element in lamq.inline
+-//   lamq.tensor.type         [i32]  ggml type
++//   lamq.tensor.type         [i32]  ggml type: F32, F16, BF16 (loaded as F32), I8 or I32
+ //   lamq.tensor.dims         [i64]  4 per tensor, ggml order
++//   lamq.tensor.flags        [i32]  1: the file holds one sign bit per element (set: +1), the tensor is I8 (+-1);
++//                                   2: not loaded, read at run time (the PLE table and its index)
+ //
+ //   one entry per packed weight; a tensor reference is an index in lamq.tensor.*, -1 if absent:
+ //   lamq.weight.names        [str]  the name of the GGUF tensor it stands for; that tensor is not in the GGUF
+-//   lamq.weight.kind         [i32]  0 dense, 1 experts, 2 token embedding (decoded on the host)
+-//   lamq.weight.signs_in, .signs_out, .row_scale, .lora_a, .lora_b, .row_perm   [i32]
++//   lamq.weight.kind         [i32]  0 dense, 1 experts, 2 token embedding (decoded on the host),
++//                                   3 PLE n-gram table (read and decoded on the host)
++//   lamq.weight.signs_in, .signs_out, .row_scale, .lora_a, .lora_b, .row_perm, .col_perm   [i32]
+ //   lamq.weight.part_count   [i32]  its parts are the next part_count entries of lamq.part.*
+ //
+ //   one entry per part:
+-//   lamq.part.format         [i32]  4 per part: kind, k, g, log2_K
++//   lamq.part.format         [i32]  4 per part: kind, k, g, log2_K. Kinds 0 to 2 are ggml_lamq_kind; then
++//                                   3 dense: codes is a float matrix [n, m] or [n, m, slots], no scales or table
++//                                   4 nvfp4r: codes [n / 2, m(, slots)] nibbles, scales [n / 16, m(, slots)] block
++//                                     scales, table [1] or [slots] outer scale, signs_in [16(, slots)];
++//                                     decoded to a float matrix at load
++//                                   5 mean: every row is the vector `codes`; 6 zero (both PLE only)
+ //   lamq.part.codes, .scales, .table, .signs_in, .signs_out, .slot_map          [i32]
+ //   lamq.part.group          [i32]
++//
++//   with a PLE table: lamq.ple.bucket_ids, lamq.ple.block_prefix (tensor indices), lamq.ple.block_rows  i32
+ struct llama_lamq_index {
+     enum weight_kind {
+         WEIGHT_DENSE   = 0,
+         WEIGHT_EXPERTS = 1,
+         WEIGHT_EMBD    = 2,
++        WEIGHT_PLE     = 3,
++    };
++
++    enum part_kind {
++        PART_RTR    = GGML_LAMQ_KIND_RTR,
++        PART_HT     = GGML_LAMQ_KIND_HT,
++        PART_LM     = GGML_LAMQ_KIND_LM,
++        PART_DENSE  = 3,
++        PART_NVFP4R = 4,
++        PART_MEAN   = 5,
++        PART_ZERO   = 6,
++    };
++
++    enum tensor_flags {
++        TENSOR_SIGN_BITS = 1,
++        TENSOR_NO_LOAD   = 2,
+     };
+ 
+     struct tensor {
+@@ -152,10 +236,18 @@ struct llama_lamq_index {
+         int64_t     offset = 0;
+         ggml_type   type   = GGML_TYPE_F32;
+         int64_t     ne[4]  = {1, 1, 1, 1};
++        int32_t     flags  = 0;
++
++        int64_t n_elements() const { return ne[0] * ne[1] * ne[2] * ne[3]; }
++        // in the file
++        int64_t n_bytes() const {
++            return (flags & TENSOR_SIGN_BITS) ? n_elements() / 8 : n_elements() * (int64_t) ggml_type_size(type);
++        }
+     };
+ 
+     struct part {
+-        ggml_lamq_format fmt = {};
++        int32_t          kind = PART_RTR;
++        ggml_lamq_format fmt = {}; // kinds RTR, HT and LM
+         int32_t codes = -1, scales = -1, table = -1, signs_in = -1, signs_out = -1, slot_map = -1;
+         int32_t group = 0;
+     };
+@@ -163,7 +255,7 @@ struct llama_lamq_index {
+     struct weight {
+         std::string name;
+         int32_t kind = WEIGHT_DENSE;
+-        int32_t signs_in = -1, signs_out = -1, row_scale = -1, lora_a = -1, lora_b = -1, row_perm = -1;
++        int32_t signs_in = -1, signs_out = -1, row_scale = -1, lora_a = -1, lora_b = -1, row_perm = -1, col_perm = -1;
+         std::vector<part> parts;
+     };
+ 
+@@ -171,7 +263,10 @@ struct llama_lamq_index {
+     std::string dir;
+ 
+     std::vector<std::string> files;
++    std::vector<int64_t>     file_sizes;
+     std::vector<int32_t>     inline_data;
++
++    int32_t ple_bucket_ids = -1, ple_block_prefix = -1, ple_block_rows = 0;
+     std::vector<tensor>      tensors;
+     std::vector<weight>      weights;
+ 
+@@ -200,4 +295,10 @@ struct llama_lamq_index {
+     // no_alloc: the tensors get a dummy buffer and no data
+     using ctx_bufs = std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>;
+     void load_tensors(llama_lamq & lamq, bool no_alloc, std::vector<ctx_bufs> & owned);
++
++private:
++    // the files are those the index was made for, and every weight's tensors fit each other: throws otherwise
++    void check_files() const;
++    void check_shapes() const;
++    void load_ple(llama_lamq_ple & ple, const weight & src, ggml_tensor * handle, bool no_alloc) const;
+ };
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 83c00b2..6fd5759 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -290,8 +290,10 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+         }
+ 
+         if (hparams.is_ple(il)) {
+-            layer.ple_key        = create_tensor(tn(LLM_TENSOR_PLE_KEY,        "weight", il), { n_embd, hc_dim }, flags);
+-            layer.ple_value      = create_tensor(tn(LLM_TENSOR_PLE_VALUE,      "weight", il), { n_embd, n_embd }, flags);
++            // the projections read all the heads of a token; in the released models that width equals n_embd
++            const int64_t ple_dim = (int64_t) hparams.ple_head_dim * hparams.ple_n_heads;
++            layer.ple_key        = create_tensor(tn(LLM_TENSOR_PLE_KEY,        "weight", il), { ple_dim, hc_dim }, flags);
++            layer.ple_value      = create_tensor(tn(LLM_TENSOR_PLE_VALUE,      "weight", il), { ple_dim, n_embd }, flags);
+             layer.ple_norm_key   = create_tensor(tn(LLM_TENSOR_PLE_NORM_KEY,   "weight", il), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
+             layer.ple_norm_query = create_tensor(tn(LLM_TENSOR_PLE_NORM_QUERY, "weight", il), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
+             layer.ple_norm_conv  = create_tensor(tn(LLM_TENSOR_PLE_NORM_CONV,  "weight", il), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
+@@ -1298,11 +1300,16 @@ public:
+ 
+     bool can_reuse(const llm_graph_params & params) override {
+         mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn();
+-        return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
++        const int64_t n_rows = (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
++        return rows_lamq ? rows_lamq->ne[1] == n_rows : rows->ne[0] == n_rows;
+     }
+ 
+     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
+ 
++    // a LAMQ pack: the rows are read and decoded here, F32 [ple_head_dim, ple_n_heads * n_tokens]
++    ggml_tensor * rows_lamq = nullptr;
++    std::vector<float> data_lamq;
++
+     const llama_model & model;
+ 
+     // the predecessor tokens live in the attention KV cells (ext.tok)
+@@ -1359,18 +1366,16 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+             ctx[s] = cut ? eos : t;
+         }
+ 
+-        for (int64_t n = 2; n <= n_gram; ++n) {
+-            uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
+-            for (int64_t j = 1; j < n; ++j) {
+-                mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
+-            }
+-            const int64_t base = (n - 2) * per_gram;
+-            for (int64_t g = 0; g < per_gram; ++g) {
+-                const int64_t h_i = base + g;
+-                idx[i * n_heads + h_i] =
+-                    (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
+-            }
+-        }
++        // a LAMQ pack hashes as the original model does (signed), the stock table as before (unsigned)
++        llama_lamq_ple_hash(ctx.data(), n_gram, per_gram, hparams.ple_layer_multipliers.data(),
++                hparams.ple_head_vocab_sizes.data(), hparams.ple_head_offsets.data(), rows_lamq != nullptr, idx.data() + i * n_heads);
++    }
++
++    if (rows_lamq) {
++        data_lamq.resize(idx.size() * model.lamq.ple.dim);
++        model.lamq.ple.lookup(idx.data(), (int64_t) idx.size(), data_lamq.data());
++        ggml_backend_tensor_set(rows_lamq, data_lamq.data(), 0, data_lamq.size() * sizeof(float));
++        return;
+     }
+ 
+     {
+@@ -1427,15 +1432,25 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
+     // the attention cells see every ubatch regardless of the layer types
+     auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb->get_attn());
+ 
+-    ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
+-    ggml_set_input(ple_inp->rows);
+-    ggml_tensor * rows = ple_inp->rows;
+-    res->add_input(std::move(ple_inp));
+-
+-    // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
+-    ggml_tensor * emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
+-    if (model.per_layer_tok_embd_s) {
+-        emb = ggml_scale(ctx0, emb, model.per_layer_tok_embd_scale);
++    ggml_tensor * emb = nullptr;
++    if (model.lamq.ple.handle && model.lamq.ple.handle == model.per_layer_tok_embd) {
++        // the table of a LAMQ pack stays in its file: the input is the decoded rows themselves
++        GGML_ASSERT(model.lamq.ple.dim == (int64_t) hparams.ple_head_dim);
++        ple_inp->rows_lamq = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim, n_heads * n_tokens);
++        ggml_set_input(ple_inp->rows_lamq);
++        emb = ple_inp->rows_lamq;
++        res->add_input(std::move(ple_inp));
++    } else {
++        ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
++        ggml_set_input(ple_inp->rows);
++        ggml_tensor * rows = ple_inp->rows;
++        res->add_input(std::move(ple_inp));
++
++        // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
++        emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
++        if (model.per_layer_tok_embd_s) {
++            emb = ggml_scale(ctx0, emb, model.per_layer_tok_embd_scale);
++        }
+     }
+     emb = ggml_reshape_2d(ctx0, emb, hparams.ple_head_dim * n_heads, n_tokens);
+     cb(emb, "ple_embd", -1);

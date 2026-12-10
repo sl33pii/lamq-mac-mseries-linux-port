@@ -1,7 +1,7 @@
 From e6419926260cbab0a6ca4515c4b799d5ce3cb29f Mon Sep 17 00:00:00 2001
 From: sl33pii <45739759+sl33pii@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 01:22:04 -0300
-Subject: [PATCH 4/5] lamq: load Inkling packs through an index GGUF
+Subject: [PATCH 4/6] lamq: load Inkling packs through an index GGUF
 
 An index GGUF (conversion/lamq.py) holds the hparams, the vocabulary, the pack's
 steering tensors and lamq.* keys that say where each packed tensor is in the pack's
