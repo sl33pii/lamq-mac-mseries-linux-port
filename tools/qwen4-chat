@@ -18,8 +18,9 @@ lamq_setup "$@"
 rea="${LAMQ_REASONING:-off}"
 
 if [ -z "$prompt" ]; then
+    # No context checkpoints: see tools/qwen4-server.
     # shellcheck disable=SC2086
-    lamq_run llama-cli $COMMON --reasoning "$rea" "$@"
+    lamq_run llama-cli $COMMON --ctx-checkpoints 0 --reasoning "$rea" "$@"
     exit $?
 fi
 

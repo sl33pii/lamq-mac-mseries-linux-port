@@ -16,7 +16,12 @@ port="${LAMQ_PORT:-8080}"
 case "${1:-}" in ''|-*) ;; *[!0-9]*) die "the first argument is the port, or an argument for llama-server: $1" ;; *) port="$1"; shift ;; esac
 lamq_setup "$@"
 echo "$(basename "$0"): http://${LAMQ_HOST:-127.0.0.1}:$port/ (web chat, /v1/chat/completions, /v1/messages)" >&2
-# No prompt cache in host memory: the scope's memory limit has no room for it.
+# No prompt cache and no context checkpoints in host memory: the scope's memory
+# limit has no room for them.  Qwen4 is a hybrid model, and each checkpoint is a
+# copy of its recurrent state, 130 to 190 MiB; at llama-server's default of 32 a
+# conversation reached the 5 GB limit by its third question.  Without them the
+# server still reuses a conversation it has read: a follow-up costs only its new
+# tokens.  Only edited history is read again.
 # shellcheck disable=SC2086
-lamq_run llama-server $COMMON --host "${LAMQ_HOST:-127.0.0.1}" --port "$port" -np 1 --cache-ram 0 \
+lamq_run llama-server $COMMON --host "${LAMQ_HOST:-127.0.0.1}" --port "$port" -np 1 --cache-ram 0 --ctx-checkpoints 0 \
     --jinja --reasoning "${LAMQ_REASONING:-off}" -a "${LAMQ_ALIAS:-qwen4-35b-a3b}" "$@"

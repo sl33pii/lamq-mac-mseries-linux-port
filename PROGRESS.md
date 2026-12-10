@@ -779,6 +779,11 @@ Non-blocking notes:
 
 ## Log (newest first)
 
+- 2026-12-10: **Fix: the server ran out of memory in conversations.**
+  - What happened: llama-server keeps up to 32 context checkpoints per slot. For this hybrid model each one is a host-memory copy of the recurrent state, 130 to 190 MiB. A growing conversation pushed RssAnon from 340 to 654 MiB, and the third question hit `MemoryMax=5G` (OOM kill). The M9b gate missed it because it repeated one short prompt.
+  - Fix: `--ctx-checkpoints 0` in `tools/qwen4-server` and in the interactive `tools/qwen4-chat`.
+  - Result: memory stays at 341 MiB over a four-turn conversation, and follow-ups still reuse the cache (only their 17 to 19 new tokens are processed). Interactive qwen4-chat checked.
+
 - 2026-12-10: Added the following, at the user's request:
   - `SETUP.md`: setup from scratch and porting to other M-series Macs running Linux.
   - `tools/qwen4-check`: CPU vs GPU sweep of every packed weight plus a known answer. PASS on the M3 Pro in 66 s, worst 6.6e-07.
