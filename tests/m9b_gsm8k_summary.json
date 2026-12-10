@@ -1,14 +1,14 @@
 {
- "problems": 26,
- "correct": 25,
+ "problems": 30,
+ "correct": 29,
  "gate": 24,
- "pass": false,
+ "pass": true,
  "decode_tok_s": 6.53,
- "prompt_tok_s": 26.23,
- "predicted_tokens": 3411,
- "prompt_tokens": 2809,
+ "prompt_tok_s": 26.34,
+ "predicted_tokens": 3776,
+ "prompt_tokens": 3250,
  "truncated": [],
- "peak_temp_c": 69.2,
+ "peak_temp_c": 71.5,
  "settings": "tools/qwen4-server defaults: stock routers, cache 768 MiB, -c 4096 -ub 512, direct I/O, thinking off",
  "results": [
   {
@@ -243,6 +243,42 @@
    "how": "####",
    "correct": true,
    "tokens": 123,
+   "finish": "stop"
+  },
+  {
+   "index": 26,
+   "target": "243",
+   "value": 243.0,
+   "how": "####",
+   "correct": true,
+   "tokens": 110,
+   "finish": "stop"
+  },
+  {
+   "index": 27,
+   "target": "16",
+   "value": 16.0,
+   "how": "####",
+   "correct": true,
+   "tokens": 77,
+   "finish": "stop"
+  },
+  {
+   "index": 28,
+   "target": "25",
+   "value": 25.0,
+   "how": "####",
+   "correct": true,
+   "tokens": 71,
+   "finish": "stop"
+  },
+  {
+   "index": 29,
+   "target": "104",
+   "value": 104.0,
+   "how": "####",
+   "correct": true,
+   "tokens": 107,
    "finish": "stop"
   }
  ]

@@ -16,7 +16,7 @@
 #      scored again from their text; LAMQ_GATE_GSM8K=run asks the model again (about 25 minutes more).
 #      The summary is copied to tests/m9b_gsm8k_summary.json.
 #
-# usage: tests/gate_m9b.sh    (about 3 minutes; LAMQ_GATE_PORT=<port> if 18080 is taken)
+# usage: tests/gate_m9b.sh    (about 2 minutes; LAMQ_GATE_PORT=<port> if 18080 is taken)
 set -u
 PORT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$PORT/out/m9b_gate"
@@ -55,7 +55,7 @@ grep -aq 391 "$OUT/l1.out"; check $? "(L1) the answer has 391 ($(wc -c < "$OUT/l
 ! grep -aq 'end of text\|im_end\|im_start' "$OUT/l1.out"; check $? "(L1) no template or end marker in the answer"
 grep -aq 'expert cache [0-9]* MiB' "$OUT/l1.err"; check $? "(L1) the cache choice is printed ($(grep -a -o 'expert cache [0-9]* MiB' "$OUT/l1.err"))"
 grep -aq '^lamq store: lookups = [1-9]' "$OUT/l1.err"; check $? "(L1) store statistics on exit ($(grep -a '^lamq store' "$OUT/l1.err" | cut -c1-110)...)"
-echo "      $(grep -a ' eval time' "$OUT/l1.err" | grep -v prompt | sed 's/  */ /g')"
+echo "      $(grep -a '^eval time' "$OUT/l1.err" | sed 's/  */ /g')"
 
 echo "== (L2) tools/qwen4-server $P =="
 "$PORT/tools/qwen4-server" "$P" > "$OUT/server.log" 2>&1 < /dev/null &

@@ -80,7 +80,7 @@ An OpenAI client: `OPENAI_BASE_URL=http://127.0.0.1:8080/v1 OPENAI_API_KEY=none`
 | `LAMQ_BIN`, `LAMQ_INDEX`, `LAMQ_PACK` | binaries, index GGUF, pack directory | under this directory |
 | `LAMQ_CACHE_MIB` | expert cache size, no sizing from the budget (`--lamq-cache-mib N` as an argument does the same and wins) | sized, 512 to 768 |
 | `LAMQ_GPU_BUDGET_MIB` | the budget to size from, for testing | asked from Vulkan |
-| `LAMQ_ROUTER_MODE` | `stock` or `fast` (faster, lower quality) | `stock` |
+| `LAMQ_ROUTER_MODE` | `stock` or `fast` (faster; it uses other experts, and its quality is not measured) | `stock` |
 | `LAMQ_REASONING` | `off`, `on` or `auto` | `off` |
 | `LAMQ_CTX`, `LAMQ_THREADS` | context size, CPU threads | 4096, 4 |
 | `LAMQ_MEMORY_MAX`, `LAMQ_CPU_QUOTA` | limits of the scope | `5G`, `400%` |
