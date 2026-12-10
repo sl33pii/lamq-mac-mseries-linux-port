@@ -7,7 +7,7 @@
 #
 # The answer is greedy unless a --temp is given. Thinking is off unless LAMQ_REASONING=on (or auto).
 # The expert cache is sized from the GPU's current budget; see tools/qwen4-common.sh for the environment.
-. "$(dirname "$0")/qwen4-common.sh"
+. "$(dirname "$(readlink -f "$0")")/qwen4-common.sh"
 
 prompt=""
 while [ $# -gt 0 ]; do
@@ -24,9 +24,18 @@ if [ -z "$prompt" ]; then
 fi
 
 log="$(mktemp "${TMPDIR:-/tmp}/qwen4-chat.XXXXXX")"
-trap 'rm -f "$log"' EXIT
+tmpl="$(mktemp "${TMPDIR:-/tmp}/qwen4-chat.XXXXXX")"
+trap 'rm -f "$log" "$tmpl"' EXIT
+# llama-completion does not hand --reasoning to the chat template (it renders it with thinking on), so for
+# "off" the pack's template gets the switch set in a first line of its own.
+think=()
+if [ "$rea" = off ]; then
+    [ -f "$PACK/chat_template.jinja" ] || die "chat template not found: $PACK/chat_template.jinja"
+    { printf '%s\n' '{%- set enable_thinking = false -%}'; cat "$PACK/chat_template.jinja"; } > "$tmpl"
+    think=(--chat-template-file "$tmpl")
+fi
 # shellcheck disable=SC2086
-lamq_run llama-completion $COMMON --jinja --reasoning "$rea" -cnv -st --no-display-prompt --temp 0 -n "${LAMQ_PREDICT:-512}" \
+lamq_run llama-completion $COMMON --jinja --reasoning "$rea" "${think[@]}" -cnv -st --no-display-prompt --temp 0 -n "${LAMQ_PREDICT:-512}" \
     -p "$prompt" "$@" 2> "$log" < /dev/null | sed -u -e 's/ \[end of text\]$//' -e '/^> EOF by user$/d'
 rc=${PIPESTATUS[0]}
 echo >&2

@@ -15,7 +15,7 @@
 #   LAMQ_DRY_RUN=1       print the cache choice and the command, do not run it
 # A --lamq-cache-mib N among the arguments wins over everything else.
 
-PORT="$(cd "$(dirname "$0")/.." && pwd)"
+PORT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 BIN="${LAMQ_BIN:-$PORT/llama.cpp/build/bin}"
 INDEX="${LAMQ_INDEX:-$PORT/models/qwen4-3.5-10.6.index.gguf}"
 PACK="${LAMQ_PACK:-${INDEX%.index.gguf}}"

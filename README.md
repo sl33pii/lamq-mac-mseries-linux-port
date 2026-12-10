@@ -65,7 +65,7 @@ No API key is checked; clients that insist on one can send any string. The model
     curl http://127.0.0.1:8080/v1/messages -H 'Content-Type: application/json' -H 'anthropic-version: 2023-06-01' \
         -d '{"model": "qwen4-35b-a3b", "max_tokens": 256, "messages": [{"role": "user", "content": "What is 17 * 23?"}]}'
 
-An OpenAI client: `OPENAI_BASE_URL=http://127.0.0.1:8080/v1 OPENAI_API_KEY=none`. An Anthropic client: `ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=none`. The context is 4,096 tokens by default, which is small for clients that send long system prompts or many tool definitions; `LAMQ_CTX=8192 tools/qwen4-server` raises it (the KV cache grows with it, so watch the memory limit below).
+An OpenAI client: `OPENAI_BASE_URL=http://127.0.0.1:8080/v1 OPENAI_API_KEY=none`. An Anthropic client: `ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=none`. The context is 4,096 tokens by default, which is small for clients that send long system prompts or many tool definitions; `LAMQ_CTX=8192 LAMQ_CACHE_MIB=512 tools/qwen4-server` raises it; the KV cache grows with the context, and at the defaults the server has only about 200 MiB of room under its 5 GB limit, so pair a larger context with a smaller expert cache (or a larger `LAMQ_MEMORY_MAX`).
 
 ### What the launchers do
 

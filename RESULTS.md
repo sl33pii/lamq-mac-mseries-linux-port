@@ -157,7 +157,7 @@ The reference rounds the residual stream to bfloat16, and that rounding is most 
 
 `tests/gate_m9b.sh`, 26 checks, all pass:
 
-- `tools/qwen4-chat "What is 17 * 23?"`: exit code 0, "17 × 23 = 391" with the working, 174 tokens at 6.62 tok/s. With thinking off the one-shot answer still opens with a few lines of the model's working before the answer.
+- `tools/qwen4-chat "What is 17 * 23?"`: exit code 0, "17 × 23 = **391**" with a short breakdown, 60 tokens at 6.52 tok/s, thinking off (the launcher sets `enable_thinking = false` in the chat template, since `llama-completion` does not pass `--reasoning` to it).
 - `tools/qwen4-server`: up in 4 s, on 127.0.0.1 only; the web chat page loads; `/v1/chat/completions` answers "17 × 23 = 391."; `/v1/messages` answers "Paris" (`end_turn`); SIGTERM stops it in 2 s with exit code 0 and the store statistics.
 - Server memory over 32 requests (2 API checks + 30 problems, 11 minutes): at most 468 MiB anonymous + 4,462 MiB mapped = 4,930 MiB under the 5,120 MiB limit. Sampled after each of the first 5 requests and every 5 after: anonymous 342 to 405 MiB, mapped 4,450 to 4,462 MiB, no growth; the system's available memory stayed at 10.5 to 10.9 GB.
 - Cache sizing: a GPU budget of 3,000 / 5,050 / 16,000 MiB gives 512 / 562 / 768 MiB; the machine's own budget (about 6,500 MiB) gives 768; `LAMQ_CACHE_MIB` and `--lamq-cache-mib` override it.
