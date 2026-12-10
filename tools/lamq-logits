@@ -1,0 +1,4 @@
+#!/bin/sh
+# Logits of a token sequence as a .npy file, on the CPU (--no-gpu) or on Vulkan (-ngl 99): see
+# llama.cpp/tools/lamq-logits/lamq-logits.cpp. Built by tools/build.sh as the target llama-lamq-logits.
+exec "$(dirname "$0")/../llama.cpp/build/bin/llama-lamq-logits" "$@"

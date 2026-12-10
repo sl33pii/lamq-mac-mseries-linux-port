@@ -4,7 +4,9 @@
 The LAMQ repo is imported read-only from its checkout (nothing is installed or written there).
 
 Usage (with the LAMQ venv's python):
-  lamq_ref.py inkling-fixture <out dir>   build the synthetic Inkling pack and validate it
+  lamq_ref.py inkling-fixture <out dir> [v1|rg|rg-mixed]
+                                          build the synthetic Inkling pack and validate it; rg: in the v3 layout
+                                          (expert rows in 128-row groups), rg-mixed: with mixed formats per expert
   lamq_ref.py golden <out dir>            golden vectors for test-lamq-ops (gate M1)
   lamq_ref.py golden-m3 <out dir>         golden vectors for test-lamq-rot (gate M3)
 
@@ -174,6 +176,8 @@ def cmd_golden_m3(out):
           p<i>_s_in [3, n], p<i>_s_out [3, m]; s_in [n] shared; ids [2, 4]; x [2, 4, n];
           y_shared: shared input signs, output signs per expert (Qwen4 gate+up side)
           y_each:   input and output signs per expert (Qwen4 down side)
+          xb [T, n], yb_shared, yb_each: the same for one activation per token
+          x_swapped [T, n, ids], ids_swapped [ids, T]: x and ids with the first two ggml dimensions swapped
     """
     import torch
     torch.set_num_threads(2)
@@ -295,7 +299,20 @@ def cmd_golden_m3(out):
         so = torch.from_numpy(s_out_e[p][s])
         y_shared[t, i] = f64(F.rht_out(F.rht_in(xt, torch.from_numpy(s_in)) @ Qs[p][s].T, so))[0]
         y_each[t, i] = f64(F.rht_out(F.rht_in(xt, torch.from_numpy(s_in_e[p][s])) @ Qs[p][s].T, so))[0]
-    for what, a in (("s_in", s_in), ("ids", eids), ("x", x), ("y_shared", y_shared), ("y_each", y_each)):
+    # one activation per token that all its experts read, the gate and up side of llama.cpp's build_moe_ffn
+    xb = rng.standard_normal((eids.shape[0], n)).astype(np.float32)
+    yb_shared = np.zeros((*eids.shape, m))
+    yb_each = np.zeros((*eids.shape, m))
+    for t, i in np.ndindex(*eids.shape):
+        p, s = where[eids[t, i]]
+        xt = torch.from_numpy(xb[t][None])
+        so = torch.from_numpy(s_out_e[p][s])
+        yb_shared[t, i] = f64(F.rht_out(F.rht_in(xt, torch.from_numpy(s_in)) @ Qs[p][s].T, so))[0]
+        yb_each[t, i] = f64(F.rht_out(F.rht_in(xt, torch.from_numpy(s_in_e[p][s])) @ Qs[p][s].T, so))[0]
+    # x and ids with their first two ggml dimensions swapped: the test swaps them back, as views
+    for what, a in (("s_in", s_in), ("ids", eids), ("x", x), ("y_shared", y_shared), ("y_each", y_each),
+                    ("xb", xb), ("yb_shared", yb_shared), ("yb_each", yb_each),
+                    ("x_swapped", x.transpose(0, 2, 1)), ("ids_swapped", eids.T)):
         save(out / f"{name}.{what}.npy", a)
     lines.append(f"exp {name} {m} {n} {n_expert} " + " ".join(" ".join(str(v) for v in FORMATS[f]) for f in slabs))
 
@@ -303,7 +320,7 @@ def cmd_golden_m3(out):
     print(f"golden-m3: {len(lines)} cases in {out}")
 
 
-def cmd_inkling_fixture(out):
+def cmd_inkling_fixture(out, layout="v1"):
     import shutil
     from runtime_cuda.tests.fixture import build_mini_packed_dir
     from runtime_cuda.inkling.schema import validate_packed_dir
@@ -320,6 +337,12 @@ def cmd_inkling_fixture(out):
     ns = {"np": np, "json": json, "Path": Path}
     exec(compile(ast.Module(body=fn, type_ignores=[]), str(src), "exec"), ns)
     ns["_add_model_type"](out)
+    if layout != "v1":
+        # the v3 layout: expert rows in groups of 128, each with its own (format, slab index). "rg-mixed" also
+        # moves one row group of every expert to its neighbour's slab entry, so that the groups of an expert differ
+        # in format, and replaces the +-1 input signs of the expert sides by float16 column scales
+        from runtime_cuda.tests.fixture import convert_row_groups
+        convert_row_groups(out, mixed=layout == "rg-mixed")
     summary = validate_packed_dir(out)
     print(f"inkling mini fixture: {out} ({sum(p.stat().st_size for p in out.iterdir()) / 1e6:.1f} MB)")
     print(f"validate_packed_dir: OK {summary}")
@@ -327,6 +350,9 @@ def cmd_inkling_fixture(out):
 
 if __name__ == "__main__":
     cmds = {"golden": cmd_golden, "golden-m3": cmd_golden_m3, "inkling-fixture": cmd_inkling_fixture}
-    if len(sys.argv) != 3 or sys.argv[1] not in cmds:
+    if len(sys.argv) == 4 and sys.argv[1] == "inkling-fixture" and sys.argv[3] in ("v1", "rg", "rg-mixed"):
+        cmd_inkling_fixture(Path(sys.argv[2]), sys.argv[3])
+    elif len(sys.argv) != 3 or sys.argv[1] not in cmds:
         sys.exit(__doc__)
-    cmds[sys.argv[1]](Path(sys.argv[2]))
+    else:
+        cmds[sys.argv[1]](Path(sys.argv[2]))
