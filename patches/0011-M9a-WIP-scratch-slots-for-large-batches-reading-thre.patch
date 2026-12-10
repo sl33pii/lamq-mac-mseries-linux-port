@@ -1,0 +1,812 @@
+From 0957e4ba429f7663a837677789d2d158fb809de1 Mon Sep 17 00:00:00 2001
+From: sl33pii <45739759+sl33pii@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 04:25:34 -0300
+Subject: [PATCH 11/13] M9a WIP: scratch slots for large batches, reading
+ threads, one reserved output per prompt batch
+
+---
+ src/llama-context.cpp    |  16 +-
+ src/llama-lamq-store.cpp | 387 ++++++++++++++++++++++++++++++++-------
+ src/llama-lamq-store.h   |  21 +++
+ src/llama-lamq.cpp       |  95 +++++++++-
+ src/llama-lamq.h         |   3 +
+ src/llama-model.cpp      |   2 +
+ 6 files changed, 453 insertions(+), 71 deletions(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 72987c9..182c89b 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -642,7 +642,13 @@ llama_context::~llama_context() {
+     moe_cache.reset();
+ 
+     if (model.lamq.store) {
+-        LLAMA_LOG_INFO("%s\n", model.lamq.store->stats_line().c_str());
++        // LLAMA_LAMQ_STATS=1: on stderr whatever the log level is (the launchers)
++        const char * env_stats = getenv("LLAMA_LAMQ_STATS");
++        if (env_stats && atoi(env_stats) != 0) {
++            fprintf(stderr, "%s\n", model.lamq.store->stats_line().c_str());
++        } else {
++            LLAMA_LOG_INFO("%s\n", model.lamq.store->stats_line().c_str());
++        }
+     }
+ 
+     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
+@@ -852,7 +858,13 @@ void llama_context::sched_reserve() {
+     int n_inputs_tg        = -1;
+     int n_input_tensors_tg = -1;
+ 
+-    const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
++    uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
++    if (model.lamq.store) {
++        // a LAMQ split pack lives in a small device budget, and its head is about 3 MB of compute buffer per output:
++        // reserve a prompt batch with one output per sequence. A batch that asks for more outputs makes the
++        // scheduler allocate again ("graph reallocs").
++        n_outputs_pp = std::min<uint32_t>(n_outputs_pp, n_seqs);
++    }
+ 
+     // reserve pp (prompt processing) graph first so that buffers are only allocated once
+     {
+diff --git a/src/llama-lamq-store.cpp b/src/llama-lamq-store.cpp
+index d6cf394..ddeb933 100644
+--- a/src/llama-lamq-store.cpp
++++ b/src/llama-lamq-store.cpp
+@@ -7,8 +7,12 @@
+ #include <cinttypes>
+ #include <climits>
+ #include <cstdlib>
++#include <atomic>
++#include <condition_variable>
+ #include <cstring>
++#include <functional>
+ #include <mutex>
++#include <thread>
+ #include <stdexcept>
+ 
+ #include <fcntl.h>
+@@ -21,7 +25,22 @@ constexpr int64_t k_align = 4096;
+ // codes, scales, table, signs_in, signs_out
+ enum { C_CODES = 0, C_SCALES = 1, C_TABLE = 2, C_SIGNS_IN = 3, C_SIGNS_OUT = 4, C_COUNT = 5 };
+ 
++struct slab_state;
++
++// scratch slots: shared by the slabs of all layers that have the same tensors, for one layer's batch at a time
++struct scratch_state {
++    llama_lamq_store::component comp[5];
++    ggml_tensor * slot_map = nullptr;  // i32 [1, n_expert], on the device
++    int32_t n_slots = 0;
++    int32_t used    = 0;
++    const slab_state * owner = nullptr; // the slab whose experts the slots hold
++    std::vector<int32_t> map;           // [n_expert]: the owner's experts -> scratch slot, -1 for the others
++    bool dirty = false;                 // map differs from slot_map
++};
++
+ struct slab_state : llama_lamq_store::slab {
++    scratch_state * sc = nullptr;      // of slabs that evict
++    bool dirty = false;                // map differs from slot_map (within a lookup)
+     std::vector<int32_t>  cold_of;     // [n_expert]: index in cold, -1 for the others
+     std::vector<int32_t>  slot_expert; // [n_cache]: the expert in a cache slot, -1 if empty
+     std::vector<uint64_t> slot_tick;   // [n_cache]: the lookup that used it last
+@@ -45,12 +64,141 @@ struct layer_state {
+ 
+ } // namespace
+ 
++namespace {
++
++// a staging buffer of one reading thread: one expert of one slab at a time
++struct io_buf {
++    uint8_t * stage      = nullptr;
++    size_t    stage_size = 0;
++    std::vector<uint8_t> expand;
++    // what this thread did in the current run
++    uint64_t bytes    = 0;
++    double   read_s   = 0.0;
++    double   upload_s = 0.0;
++
++    io_buf() = default;
++    io_buf(const io_buf &) = delete;
++    io_buf & operator=(const io_buf &) = delete;
++    ~io_buf() { free(stage); }
++
++    uint8_t * staging(size_t size) {
++        if (size > stage_size) {
++            free(stage);
++            stage = nullptr;
++            const size_t want = (size + k_align - 1) / k_align * k_align;
++            if (posix_memalign((void **) &stage, k_align, want) != 0) {
++                GGML_ABORT("lamq store: cannot allocate %zu bytes", want);
++            }
++            stage_size = want;
++        }
++        return stage;
++    }
++};
++
++// the threads that read missing experts: the calling thread and n - 1 workers
++struct io_pool {
++    std::vector<std::thread> threads;
++    std::vector<std::unique_ptr<io_buf>> bufs; // one per thread, the caller's last
++    std::mutex              mutex;
++    std::condition_variable cv_work, cv_done;
++    const std::function<void(size_t, io_buf &)> * fn = nullptr;
++    size_t              n_jobs  = 0;
++    std::atomic<size_t> next { 0 };
++    size_t              pending = 0;
++    uint64_t            gen     = 0;
++    bool                stop    = false;
++
++    explicit io_pool(int n) {
++        n = std::max(n, 1);
++        for (int i = 0; i < n; ++i) {
++            bufs.push_back(std::make_unique<io_buf>());
++        }
++        for (int i = 0; i + 1 < n; ++i) {
++            threads.emplace_back([this, i] { work(*bufs[i]); });
++        }
++    }
++
++    ~io_pool() {
++        {
++            std::lock_guard<std::mutex> lock(mutex);
++            stop = true;
++        }
++        cv_work.notify_all();
++        for (auto & t : threads) {
++            t.join();
++        }
++    }
++
++    void drain(io_buf & buf) {
++        for (size_t i = next.fetch_add(1); i < n_jobs; i = next.fetch_add(1)) {
++            (*fn)(i, buf);
++        }
++    }
++
++    void work(io_buf & buf) {
++        uint64_t seen = 0;
++        for (;;) {
++            {
++                std::unique_lock<std::mutex> lock(mutex);
++                cv_work.wait(lock, [&] { return stop || gen != seen; });
++                if (stop) {
++                    return;
++                }
++                seen = gen;
++            }
++            drain(buf);
++            {
++                std::lock_guard<std::mutex> lock(mutex);
++                pending--;
++            }
++            cv_done.notify_one();
++        }
++    }
++
++    // f(job, buffer of the thread) for the jobs 0..n, in any order
++    void run(size_t n, const std::function<void(size_t, io_buf &)> & f) {
++        if (n == 0) {
++            return;
++        }
++        fn     = &f;
++        n_jobs = n;
++        if (n == 1 || threads.empty()) {
++            next = 0;
++            drain(*bufs.back());
++            return;
++        }
++        {
++            std::lock_guard<std::mutex> lock(mutex);
++            next    = 0;
++            pending = threads.size();
++            gen++;
++        }
++        cv_work.notify_all();
++        drain(*bufs.back());
++        std::unique_lock<std::mutex> lock(mutex);
++        cv_done.wait(lock, [&] { return pending == 0; });
++    }
++};
++
++// one expert to read: into slot `slot` of the tensors `comp` (a slab's own, or its scratch)
++struct fetch_job {
++    layer_state * l = nullptr;
++    const llama_lamq_store::component * comp = nullptr;
++    ggml_tensor * dense = nullptr;
++    int64_t n = 0, m = 0;
++    const llama_lamq_store::cold_expert * c = nullptr;
++    int32_t slot = -1;
++};
++
++} // namespace
++
+ struct llama_lamq_store::impl {
+     bool direct_io;
+     bool no_alloc;
+     bool finished = false;
+ 
+     std::vector<std::unique_ptr<layer_state>> layers;
++    std::vector<std::unique_ptr<scratch_state>> scratches;
+ 
+     ggml_context_ptr        ctx;
+     ggml_backend_buffer_ptr buf;
+@@ -59,43 +207,31 @@ struct llama_lamq_store::impl {
+     stats    st;
+     uint64_t tick = 0;
+ 
+-    // staging: one expert of one slab at a time
+-    uint8_t * stage      = nullptr;
+-    size_t    stage_size = 0;
+-    std::vector<uint8_t>  expand;
++    std::unique_ptr<io_pool> pool;
++    std::vector<fetch_job>   jobs;
+     std::vector<int32_t>  ids;
+     std::vector<int32_t>  uniq;
+     std::vector<int32_t>  need;
+ 
+-    impl(bool direct_io, bool no_alloc) : direct_io(direct_io), no_alloc(no_alloc) {}
++    impl(bool direct_io, bool no_alloc) : direct_io(direct_io), no_alloc(no_alloc) {
++        const char * env = getenv("LLAMA_LAMQ_IO_THREADS");
++        pool = std::make_unique<io_pool>(env ? atoi(env) : 4);
++    }
+ 
+     ~impl() {
++        pool.reset();
+         for (auto & l : layers) {
+             if (l->fd >= 0) {
+                 close(l->fd);
+             }
+         }
+-        free(stage);
+-    }
+-
+-    uint8_t * staging(size_t size) {
+-        if (size > stage_size) {
+-            free(stage);
+-            stage = nullptr;
+-            const size_t want = (size + k_align - 1) / k_align * k_align;
+-            if (posix_memalign((void **) &stage, k_align, want) != 0) {
+-                GGML_ABORT("lamq store: cannot allocate %zu bytes", want);
+-            }
+-            stage_size = want;
+-        }
+-        return stage;
+     }
+ 
+     // the bytes [lo, hi) of the layer's cold file; returns where lo is in the staging buffer
+-    const uint8_t * read(layer_state & l, int64_t lo, int64_t hi) {
++    static const uint8_t * read(io_buf & io, layer_state & l, int64_t lo, int64_t hi) {
+         const int64_t a_lo = lo / k_align * k_align;
+         const int64_t a_hi = (hi + k_align - 1) / k_align * k_align;
+-        uint8_t * dst = staging((size_t) (a_hi - a_lo));
++        uint8_t * dst = io.staging((size_t) (a_hi - a_lo));
+         const int64_t t0 = ggml_time_us();
+         int64_t done = 0;
+         while (done < hi - a_lo) {
+@@ -109,50 +245,61 @@ struct llama_lamq_store::impl {
+             }
+             done += r;
+         }
+-        st.read_s     += (ggml_time_us() - t0) * 1e-6;
+-        st.bytes_read += (uint64_t) (hi - lo);
++        io.read_s += (ggml_time_us() - t0) * 1e-6;
++        io.bytes  += (uint64_t) (hi - lo);
+         return dst + (lo - a_lo);
+     }
+ 
+-    // expert `c` of slab `s` into slot `slot` of its tensors
+-    void fetch(layer_state & l, slab_state & s, const cold_expert & c, int32_t slot) {
++    // one expert into its slot (any thread of the pool; the jobs of a run write different slots)
++    static void fetch(const fetch_job & j, io_buf & io) {
++        const cold_expert & c = *j.c;
+         int64_t lo = INT64_MAX, hi = 0;
+         for (int k = 0; k < C_COUNT; ++k) {
+             if (c.offset[k] >= 0) {
+                 lo = std::min(lo, c.offset[k]);
+-                hi = std::max(hi, c.offset[k] + s.comp[k].file_bytes);
++                hi = std::max(hi, c.offset[k] + j.comp[k].file_bytes);
+             }
+         }
+-        const uint8_t * data = read(l, lo, hi);
++        const uint8_t * data = read(io, *j.l, lo, hi);
+ 
+         const int64_t t0 = ggml_time_us();
+-        if (s.dense) {
++        if (j.dense) {
+             // nvfp4r: the floats of LAMQ's decode_nvfp4
+             float outer;
+             memcpy(&outer, data + (c.offset[C_TABLE] - lo), sizeof(outer));
+-            const size_t n_bytes = (size_t) (s.n * s.m) * sizeof(float);
+-            expand.resize(n_bytes);
+-            llama_lamq_nvfp4r_decode(data + (c.offset[C_CODES] - lo), data + (c.offset[C_SCALES] - lo), outer, s.n, s.m, (float *) expand.data());
+-            ggml_backend_tensor_set(s.dense, expand.data(), (size_t) slot * n_bytes, n_bytes);
++            const size_t n_bytes = (size_t) (j.n * j.m) * sizeof(float);
++            io.expand.resize(n_bytes);
++            llama_lamq_nvfp4r_decode(data + (c.offset[C_CODES] - lo), data + (c.offset[C_SCALES] - lo), outer, j.n, j.m, (float *) io.expand.data());
++            ggml_backend_tensor_set(j.dense, io.expand.data(), (size_t) j.slot * n_bytes, n_bytes);
+         }
+         for (int k = 0; k < C_COUNT; ++k) {
+-            const component & comp = s.comp[k];
++            const component & comp = j.comp[k];
+             if (comp.tensor == nullptr || c.offset[k] < 0) {
+                 continue;
+             }
+             const uint8_t * src = data + (c.offset[k] - lo);
+             if (comp.sign_bits) {
+                 const size_t n = (size_t) comp.file_bytes * 8;
+-                expand.resize(n);
++                io.expand.resize(n);
+                 for (size_t i = 0; i < n; ++i) {
+-                    expand[i] = (uint8_t) (int8_t) ((src[i / 8] >> (i % 8)) & 1 ? 1 : -1);
++                    io.expand[i] = (uint8_t) (int8_t) ((src[i / 8] >> (i % 8)) & 1 ? 1 : -1);
+                 }
+-                ggml_backend_tensor_set(comp.tensor, expand.data(), (size_t) slot * n, n);
++                ggml_backend_tensor_set(comp.tensor, io.expand.data(), (size_t) j.slot * n, n);
+             } else {
+-                ggml_backend_tensor_set(comp.tensor, src, (size_t) slot * (size_t) comp.file_bytes, (size_t) comp.file_bytes);
++                ggml_backend_tensor_set(comp.tensor, src, (size_t) j.slot * (size_t) comp.file_bytes, (size_t) comp.file_bytes);
++            }
++        }
++        io.upload_s += (ggml_time_us() - t0) * 1e-6;
++    }
++
++    // a lookup of n ids in this layer is served with the scratch slots (the graph is built to match: batch())
++    bool batch(const layer_state & l, int64_t n) const {
++        for (const slab_state & s : l.slabs) {
++            if (s.sc != nullptr && n > s.n_cache) {
++                return true;
+             }
+         }
+-        st.upload_s += (ggml_time_us() - t0) * 1e-6;
++        return false;
+     }
+ 
+     // make the experts sel[0..n) resident in every slab of the layer
+@@ -172,7 +319,24 @@ struct llama_lamq_store::impl {
+         st.lookups++;
+         tick++;
+ 
++        const bool in_batch = batch(l, (int64_t) n);
++        if (in_batch) {
++            st.batch_lookups++;
++        }
++
++        // 1. where each missing expert goes
++        jobs.clear();
+         for (slab_state & s : l.slabs) {
++            scratch_state * sc = in_batch ? s.sc : nullptr;
++            s.dirty = false;
++            if (sc != nullptr && sc->owner != &s) {
++                // the scratch slots held the experts of another layer
++                sc->owner = &s;
++                sc->used  = 0;
++                std::fill(sc->map.begin(), sc->map.end(), -1);
++                sc->dirty = true;
++            }
++
+             need.clear();
+             for (int32_t e : uniq) {
+                 const int32_t ic = s.cold_of[e];
+@@ -187,6 +351,8 @@ struct llama_lamq_store::impl {
+                 if (s.map[e] >= 0) {
+                     st.cache_hits++;
+                     s.slot_tick[s.map[e] - s.n_hot] = tick;
++                } else if (sc != nullptr && sc->map[e] >= 0) {
++                    st.cache_hits++; // still there from the last batch
+                 } else {
+                     need.push_back(ic);
+                 }
+@@ -199,40 +365,89 @@ struct llama_lamq_store::impl {
+                 return s.cold[a].offset[C_CODES] < s.cold[b].offset[C_CODES];
+             });
+             for (int32_t ic : need) {
+-                // an empty slot, else the least recently used one that this lookup does not read
+-                int32_t slot = -1;
+-                for (int32_t i = 0; i < s.n_cache; ++i) {
+-                    if (s.slot_expert[i] < 0) {
+-                        slot = i;
+-                        break;
++                fetch_job j;
++                j.l = &l;
++                j.c = &s.cold[ic];
++                if (sc != nullptr) {
++                    // a batch: the cache slots stay as they are, the missing experts go to the scratch slots
++                    GGML_ASSERT(sc->used < sc->n_slots);
++                    j.comp = sc->comp;
++                    j.slot = sc->used++;
++                    sc->map[s.cold[ic].expert] = j.slot;
++                    sc->dirty = true;
++                    st.batch_misses++;
++                } else {
++                    // an empty slot, else the least recently used one that this lookup does not read
++                    int32_t slot = -1;
++                    for (int32_t i = 0; i < s.n_cache; ++i) {
++                        if (s.slot_expert[i] < 0) {
++                            slot = i;
++                            break;
++                        }
++                        if (s.slot_tick[i] != tick && (slot < 0 || s.slot_tick[i] < s.slot_tick[slot])) {
++                            slot = i;
++                        }
+                     }
+-                    if (s.slot_tick[i] != tick && (slot < 0 || s.slot_tick[i] < s.slot_tick[slot])) {
+-                        slot = i;
++                    if (slot < 0) {
++                        GGML_ABORT("lamq store: %s has %d cache slots, one batch selects more of its experts "
++                                "(raise --lamq-cache-mib or lower the batch size)", s.name.c_str(), s.n_cache);
+                     }
++                    if (s.slot_expert[slot] >= 0) {
++                        s.map[s.slot_expert[slot]] = -1;
++                        st.evictions++;
++                        l.evictions++;
++                    }
++                    s.slot_expert[slot]      = s.cold[ic].expert;
++                    s.slot_tick[slot]        = tick;
++                    s.map[s.cold[ic].expert] = s.n_hot + slot;
++                    s.dirty = true;
++                    j.comp  = s.comp;
++                    j.dense = s.dense;
++                    j.n     = s.n;
++                    j.m     = s.m;
++                    j.slot  = s.n_hot + slot;
+                 }
+-                if (slot < 0) {
+-                    GGML_ABORT("lamq store: %s has %d cache slots, one batch selects more of its experts "
+-                            "(raise --lamq-cache-mib or lower the batch size)", s.name.c_str(), s.n_cache);
+-                }
+-                if (s.slot_expert[slot] >= 0) {
+-                    s.map[s.slot_expert[slot]] = -1;
+-                    st.evictions++;
+-                    l.evictions++;
+-                }
+-                fetch(l, s, s.cold[ic], s.n_hot + slot);
+-                s.slot_expert[slot]      = s.cold[ic].expert;
+-                s.slot_tick[slot]        = tick;
+-                s.map[s.cold[ic].expert] = s.n_hot + slot;
++                jobs.push_back(j);
+                 st.misses++;
+             }
++        }
+ 
+-            ggml_backend_tensor_set(s.slot_map, s.map.data(), 0, s.map.size() * sizeof(int32_t));
+-            if (s.slot_map0) {
+-                ids.resize(s.map.size());
+-                for (size_t e = 0; e < s.map.size(); ++e) {
+-                    ids[e] = std::max(s.map[e], 0);
++        // 2. read them
++        if (!jobs.empty()) {
++            const int64_t t0 = ggml_time_us();
++            pool->run(jobs.size(), [&](size_t i, io_buf & io) { fetch(jobs[i], io); });
++            st.fetch_s += (ggml_time_us() - t0) * 1e-6;
++            for (auto & io : pool->bufs) {
++                st.bytes_read += io->bytes;
++                st.read_s     += io->read_s;
++                st.upload_s   += io->upload_s;
++                if (in_batch) {
++                    st.batch_bytes_read += io->bytes;
+                 }
+-                ggml_backend_tensor_set(s.slot_map0, ids.data(), 0, ids.size() * sizeof(int32_t));
++                io->bytes    = 0;
++                io->read_s   = 0.0;
++                io->upload_s = 0.0;
++            }
++            if (in_batch) {
++                st.batch_fetch_s += (ggml_time_us() - t0) * 1e-6;
++            }
++        }
++
++        // 3. the slot maps
++        for (slab_state & s : l.slabs) {
++            if (s.dirty) {
++                ggml_backend_tensor_set(s.slot_map, s.map.data(), 0, s.map.size() * sizeof(int32_t));
++                if (s.slot_map0) {
++                    ids.resize(s.map.size());
++                    for (size_t e = 0; e < s.map.size(); ++e) {
++                        ids[e] = std::max(s.map[e], 0);
++                    }
++                    ggml_backend_tensor_set(s.slot_map0, ids.data(), 0, ids.size() * sizeof(int32_t));
++                }
++            }
++            if (in_batch && s.sc != nullptr && s.sc->dirty) {
++                ggml_backend_tensor_set(s.sc->slot_map, s.sc->map.data(), 0, s.sc->map.size() * sizeof(int32_t));
++                s.sc->dirty = false;
+             }
+         }
+     }
+@@ -278,9 +493,37 @@ void llama_lamq_store::add_slab(int32_t layer, slab && s) {
+     ss.slot_expert.assign(ss.n_cache, -1);
+     ss.slot_tick.assign(ss.n_cache, 0);
+     ss.no_evict = ss.n_cache >= (int32_t) ss.cold.size();
++    if (ss.scratch >= 0) {
++        GGML_ASSERT(ss.scratch < (int32_t) pimpl->scratches.size() && ss.dense == nullptr);
++        ss.sc = pimpl->scratches[ss.scratch].get();
++        GGML_ASSERT((int64_t) ss.sc->map.size() == l.n_expert && ss.sc->n_slots >= (int32_t) ss.cold.size());
++        for (int k = 0; k < C_COUNT; ++k) {
++            GGML_ASSERT((ss.comp[k].tensor != nullptr) == (ss.sc->comp[k].tensor != nullptr));
++            ss.sc->comp[k].file_bytes = ss.comp[k].file_bytes;
++            ss.sc->comp[k].sign_bits  = ss.comp[k].sign_bits;
++        }
++    }
+     l.slabs.push_back(std::move(ss));
+ }
+ 
++int32_t llama_lamq_store::add_scratch(ggml_tensor * const tensors[5], ggml_tensor * slot_map, int32_t n_slots) {
++    GGML_ASSERT(!pimpl->finished && slot_map != nullptr && n_slots > 0);
++    auto sc = std::make_unique<scratch_state>();
++    for (int k = 0; k < C_COUNT; ++k) {
++        sc->comp[k].tensor = tensors[k];
++    }
++    sc->slot_map = slot_map;
++    sc->n_slots  = n_slots;
++    sc->map.assign((size_t) ggml_nelements(slot_map), -1);
++    pimpl->scratches.push_back(std::move(sc));
++    return (int32_t) pimpl->scratches.size() - 1;
++}
++
++bool llama_lamq_store::batch(int32_t layer, int64_t n_ids) const {
++    GGML_ASSERT(layer >= 0 && layer < (int32_t) pimpl->layers.size());
++    return pimpl->batch(*pimpl->layers[layer], n_ids);
++}
++
+ void llama_lamq_store::finish() {
+     GGML_ASSERT(!pimpl->finished);
+     pimpl->finished = true;
+@@ -450,7 +693,7 @@ int64_t llama_lamq_store::max_experts() const {
+     int64_t res = INT64_MAX;
+     for (const auto & l : pimpl->layers) {
+         for (const slab_state & s : l->slabs) {
+-            if (!s.no_evict) {
++            if (!s.no_evict && s.sc == nullptr) {
+                 res = std::min<int64_t>(res, s.n_cache);
+             }
+         }
+@@ -469,10 +712,20 @@ std::string llama_lamq_store::stats_line() const {
+     for (const auto & l : pimpl->layers) {
+         n_evicting += l->evictions > 0;
+     }
+-    return format("lamq store: lookups = %" PRIu64 ", calls = %" PRIu64 ", hot hits = %" PRIu64 ", cache hits = %" PRIu64 ", misses = %" PRIu64
++    std::string res = format("lamq store: lookups = %" PRIu64 ", calls = %" PRIu64 ", hot hits = %" PRIu64 ", cache hits = %" PRIu64 ", misses = %" PRIu64
+             ", evictions = %" PRIu64 " in %zu of %zu layers, read = %.2f MiB in %.3f s, uploads %.3f s",
+             st.lookups, st.calls, st.hot_hits, st.cache_hits, st.misses, st.evictions, n_evicting, pimpl->layers.size(),
+             st.bytes_read / 1024.0 / 1024.0, st.read_s, st.upload_s);
++    // read and upload seconds are summed over the reading threads; fetch is the time the lookups waited for them
++    res += format(", fetch %.3f s on %zu threads", st.fetch_s, pimpl->pool->bufs.size());
++    if (st.calls > 0) {
++        res += format(" (hit rate %.1f%% hot + %.1f%% cache)", 100.0 * st.hot_hits / st.calls, 100.0 * st.cache_hits / st.calls);
++    }
++    if (st.batch_lookups > 0) {
++        res += format("; batches: lookups = %" PRIu64 ", misses = %" PRIu64 ", read = %.2f MiB, fetch %.3f s",
++                st.batch_lookups, st.batch_misses, st.batch_bytes_read / 1024.0 / 1024.0, st.batch_fetch_s);
++    }
++    return res;
+ }
+ 
+ size_t llama_lamq_store::n_slabs() const {
+diff --git a/src/llama-lamq-store.h b/src/llama-lamq-store.h
+index 02b475c..b2c410e 100644
+--- a/src/llama-lamq-store.h
++++ b/src/llama-lamq-store.h
+@@ -32,6 +32,13 @@
+ //   - The cache is sized at load: --lamq-cache-mib (default 1024) is shared among the slabs in proportion to
+ //     their cold experts, and a slab never gets fewer slots than one token selects. LLAMA_LAMQ_CACHE_SLOTS=N
+ //     gives every slab N cache slots instead (tests).
++//   - Large batches (a prompt): a lookup of more ids than a slab has cache slots leaves the cache as it is and
++//     reads the missing experts into scratch slots, which the slabs of all layers with the same tensors share
++//     (one layer runs at a time). The graph of such a batch reads each slab twice: its own slots, and the
++//     scratch slots through their own slot map. The scratch slots hold every cold expert of the largest such
++//     slab, so n_ubatch is not limited. LLAMA_LAMQ_SCRATCH=0 turns them off (n_ubatch is then limited as above);
++//     with LLAMA_LAMQ_CACHE_SLOTS they are off unless LLAMA_LAMQ_SCRATCH=1.
++//   - Missing experts are read by LLAMA_LAMQ_IO_THREADS threads (default 4), one expert each at a time.
+ //   - The memory-fit pass of llama.cpp loads a model without data and sees no bytes for packed tensors or slabs:
+ //     run a split pack with an explicit -ngl.
+ class llama_lamq_store {
+@@ -46,6 +53,12 @@ public:
+         uint64_t bytes_read = 0;
+         double   read_s     = 0.0;
+         double   upload_s   = 0.0;
++        double   fetch_s    = 0.0; // wall time of the reads and uploads (read_s and upload_s add up the threads)
++        // of these, the lookups of batches that were served with the scratch slots
++        uint64_t batch_lookups    = 0;
++        uint64_t batch_misses     = 0;
++        uint64_t batch_bytes_read = 0;
++        double   batch_fetch_s    = 0.0;
+     };
+ 
+     // one tensor of a slab, with a slot as its last dimension
+@@ -69,6 +82,7 @@ public:
+         int64_t n = 0, m = 0;             // nvfp4r: the matrix of one expert
+         int32_t n_hot   = 0;
+         int32_t n_cache = 0;
++        int32_t scratch = -1;             // add_scratch: the scratch slots this slab reads large batches from
+         std::vector<int32_t>     map;     // [n_expert]: the slot maps as loaded (hot experts)
+         std::vector<cold_expert> cold;
+     };
+@@ -79,6 +93,9 @@ public:
+     // building (llama_lamq_index::load_tensors): the layer that reads `path`, then its slabs
+     int32_t add_layer(const std::string & path, int64_t n_expert);
+     void    add_slab(int32_t layer, slab && s);
++    // scratch slots for slabs with these tensors (codes, scales, -, signs_in, signs_out; the slot is the last
++    // dimension) and their slot map, i32 [1, n_expert], which starts as -1
++    int32_t add_scratch(ggml_tensor * const tensors[5], ggml_tensor * slot_map, int32_t n_slots);
+     // after the last slab: opens the files and makes the lookup tensors
+     void    finish();
+ 
+@@ -89,6 +106,10 @@ public:
+     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph);
+     static bool sched_copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * store);
+ 
++    // a lookup of n_ids ids in this layer is served with the scratch slots: the graph then also reads the
++    // scratch parts of the layer's weights (llama_lamq_part::x_*)
++    bool batch(int32_t layer, int64_t n_ids) const;
++
+     // the most distinct experts one lookup may select (INT64_MAX: any number)
+     int64_t max_experts() const;
+ 
+diff --git a/src/llama-lamq.cpp b/src/llama-lamq.cpp
+index b6a409a..8820f11 100644
+--- a/src/llama-lamq.cpp
++++ b/src/llama-lamq.cpp
+@@ -133,8 +133,25 @@ ggml_tensor * llama_lamq_build_mm_id(
+     ggml_tensor * x_rot    = nullptr; // rotated with the signs of the weight
+     ggml_tensor * x_ids    = nullptr; // one activation per id, for the signs of a slot
+ 
++    // a large batch of a split pack: the experts that the cache slots do not hold are in the scratch slots,
++    // which are one more part of the same row group (an expert is in one of the two, or in neither)
++    std::vector<llama_lamq_part> parts = w.parts;
++    if (w.store && w.store->batch(w.store_layer, n_ids * n_tokens)) {
++        for (const llama_lamq_part & p : w.parts) {
++            if (p.x_codes) {
++                llama_lamq_part x = p;
++                x.codes     = p.x_codes;
++                x.scales    = p.x_scales;
++                x.signs_in  = p.x_signs_in;
++                x.signs_out = p.x_signs_out;
++                x.slot_map  = p.x_slot_map;
++                parts.push_back(x);
++            }
++        }
++    }
++
+     std::map<int32_t, ggml_tensor *> groups;
+-    for (const llama_lamq_part & p : w.parts) {
++    for (const llama_lamq_part & p : parts) {
+         ggml_tensor * slots = ids;
+         if (p.slot_map) {
+             if (!ids_flat) {
+@@ -1299,7 +1316,7 @@ void llama_lamq_index::load_tensors(llama_lamq & lamq, bool no_alloc, std::vecto
+         dev_tensors & d = devs[buft];
+         if (!d.ctx) {
+             ggml_init_params params = {
+-                /*.mem_size   =*/ ggml_tensor_overhead() * (3 * tensors.size() + 8),
++                /*.mem_size   =*/ ggml_tensor_overhead() * (3 * tensors.size() + 8 + 256),
+                 /*.mem_buffer =*/ NULL,
+                 /*.no_alloc   =*/ true,
+             };
+@@ -1538,6 +1555,46 @@ void llama_lamq_index::load_tensors(llama_lamq & lamq, bool no_alloc, std::vecto
+         return t;
+     };
+ 
++    // scratch slots for large batches: one set per kind of slab, with room for every cold expert of the largest
++    const auto scratch_key = [&](ggml_backend_buffer_type_t buft, const part & p, int64_t n_expert) {
++        std::string key = format("%p|%" PRId64 "|", (void *) buft, n_expert);
++        key.append((const char *) &p.fmt, sizeof(p.fmt));
++        for (int k = 0; k < 5; ++k) {
++            const int32_t it = k == 2 ? -1 : p.slab_ref(k);
++            if (it < 0) {
++                key += "|-";
++                continue;
++            }
++            const tensor & t   = tensors[it];
++            const int      dim = k == 0 ? 2 : 1;
++            key += format("|%d", (int) loaded_type(t));
++            for (int i = 0; i < 4; ++i) {
++                key += format(",%" PRId64, i == dim ? (int64_t) 0 : t.ne[i]);
++            }
++        }
++        return key;
++    };
++    struct scratch_set {
++        int64_t n_slots = 0;
++        int32_t id      = -1;
++        ggml_tensor * t[5] = { nullptr, nullptr, nullptr, nullptr, nullptr };
++        ggml_tensor * slot_map = nullptr;
++    };
++    std::map<std::string, scratch_set> scratch_sets;
++    int64_t scratch_bytes = 0, scratch_made = 0;
++    const auto use_scratch = [&](const part & p) {
++        return sp.scratch && p.cold_count > 0 && p.kind != PART_NVFP4R && cache_slots(p) < p.cold_count;
++    };
++    for (const handle & h : handles) {
++        const weight & src = weights[h.weight];
++        for (const part & p : src.parts) {
++            if (use_scratch(p)) {
++                scratch_set & ss = scratch_sets[scratch_key(h.buft, p, src.n_expert)];
++                ss.n_slots = std::max<int64_t>(ss.n_slots, p.cold_count);
++            }
++        }
++    }
++
+     size_t n_parts = 0;
+     for (const handle & h : handles) {
+         const weight & src = weights[h.weight];
+@@ -1689,6 +1746,37 @@ void llama_lamq_index::load_tensors(llama_lamq & lamq, bool no_alloc, std::vecto
+                 lp.signs_out = comp(4, 1, true);
+                 lp.slot_map  = get(h.buft, p.slot_map);
+                 lp.group     = p.group;
++                if (use_scratch(p)) {
++                    scratch_set & ss = scratch_sets.at(scratch_key(h.buft, p, src.n_expert));
++                    if (ss.id < 0) {
++                        dev_tensors & d = ctx_of(h.buft);
++                        for (int k = 0; k < 5; ++k) {
++                            const int32_t it = k == 2 ? -1 : p.slab_ref(k);
++                            if (it < 0) {
++                                continue;
++                            }
++                            const tensor & t = tensors[it];
++                            int64_t ne[4] = { t.ne[0], t.ne[1], t.ne[2], t.ne[3] };
++                            ne[k == 0 ? 2 : 1] = ss.n_slots;
++                            ss.t[k] = host_tensor(d, loaded_type(t), ne, format("lamq.scratch.%" PRId64 ".%d", scratch_made, k));
++                        }
++                        const int64_t ne[4] = { 1, src.n_expert, 1, 1 };
++                        ss.slot_map = host_tensor(d, GGML_TYPE_I32, ne, format("lamq.scratch.%" PRId64 ".slot_map", scratch_made));
++                        if (!no_alloc) {
++                            std::vector<uint8_t> none((size_t) src.n_expert * sizeof(int32_t), 0xff); // -1
++                            d.host.emplace_back(ss.slot_map, std::move(none));
++                        }
++                        ss.id = store->add_scratch(ss.t, ss.slot_map, (int32_t) ss.n_slots);
++                        scratch_made++;
++                        scratch_bytes += ss.n_slots * slot_bytes(p);
++                    }
++                    sl.scratch     = ss.id;
++                    lp.x_codes     = ss.t[0];
++                    lp.x_scales    = ss.t[1];
++                    lp.x_signs_in  = ss.t[3];
++                    lp.x_signs_out = ss.t[4];
++                    lp.x_slot_map  = ss.slot_map;
++                }
+                 if (lp.dense) {
+                     lp.slot_map0 = slot_map0(h.buft, p.slot_map);
+                 }
+@@ -1783,6 +1871,9 @@ void llama_lamq_index::load_tensors(llama_lamq & lamq, bool no_alloc, std::vecto
+         LLAMA_LOG_INFO("%s: expert store: %zu slabs, %zu cold experts (%.2f MiB), %" PRId64 " cache slots (%.2f MiB), %s, direct I/O %s\n", __func__,
+                 store->n_slabs(), store->n_cold(), cold_bytes / 1024.0 / 1024.0, store_cache_slots, store_cache_bytes / 1024.0 / 1024.0,
+                 most == INT64_MAX ? "no evictions" : format("at most %" PRId64 " experts a lookup", most).c_str(), sp.direct_io ? "on" : "off");
++        if (scratch_made > 0) {
++            LLAMA_LOG_INFO("%s: expert store: %" PRId64 " sets of scratch slots for large batches (%.2f MiB)\n", __func__, scratch_made, scratch_bytes / 1024.0 / 1024.0);
++        }
+     }
+ 
+     LLAMA_LOG_INFO("%s: %zu packed weight(s) in %zu part(s)%s\n", __func__,
+diff --git a/src/llama-lamq.h b/src/llama-lamq.h
+index dda8afb..d81265e 100644
+--- a/src/llama-lamq.h
++++ b/src/llama-lamq.h
+@@ -46,6 +46,8 @@ struct llama_lamq_part {
+     ggml_tensor * slot_map  = nullptr; // i32 [1, n_expert]: the slot of an expert in this part, -1 if it has none.
+                                        // nullptr: the ids are slots
+     ggml_tensor * slot_map0 = nullptr; // dense experts: slot_map with 0 in place of -1 (their activation is zero)
++    // split packs: scratch slots for large batches, with their own slot map (llama_lamq_store)
++    ggml_tensor * x_codes = nullptr, * x_scales = nullptr, * x_signs_in = nullptr, * x_signs_out = nullptr, * x_slot_map = nullptr;
+     int32_t       group     = 0;       // the row group these rows belong to: the parts of a group are added,
+                                        // the groups follow each other (0, 1, ...) in the rows of an expert
+ };
+@@ -304,6 +306,7 @@ struct llama_lamq_index {
+         int32_t cache_slots   = 0;                    // > 0: this many cache slots in every slab instead (tests)
+         int32_t n_expert_used = 1;                    // every slab can hold the experts of one token
+         bool    direct_io     = false;                // read the cold files with O_DIRECT
++        bool    scratch       = true;                 // scratch slots for large batches (no limit on n_ubatch)
+     };
+ 
+     struct weight {
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index c4ed92d..eb813c5 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2179,6 +2179,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         lamq_sp.cache_slots   = env_slots ? atoi(env_slots) : 0;
+         lamq_sp.n_expert_used = (int32_t) hparams.n_expert_used_max();
+         lamq_sp.direct_io     = env_direct && atoi(env_direct) != 0;
++        const char * env_scratch = getenv("LLAMA_LAMQ_SCRATCH");
++        lamq_sp.scratch       = env_scratch ? atoi(env_scratch) != 0 : lamq_sp.cache_slots <= 0;
+     }
+ 
+     if (ml.no_alloc) {

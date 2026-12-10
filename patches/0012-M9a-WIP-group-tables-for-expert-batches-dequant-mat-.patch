@@ -1,0 +1,786 @@
+From 9fc0cf982d4ced9c2592146a37b086c22482511a Mon Sep 17 00:00:00 2001
+From: sl33pii <45739759+sl33pii@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 04:39:17 -0300
+Subject: [PATCH 12/13] M9a WIP: group tables for expert batches, dequant +
+ mat-mat for dense batches on Vulkan
+
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-common.h     |   2 +
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |   2 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 156 +++++++++++++++++-
+ .../vulkan-shaders/lamq_dequant.comp          |  82 +++++++++
+ .../vulkan-shaders/lamq_mul_mat_grp.comp      | 154 +++++++++++++++++
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   4 +
+ src/llama-lamq-store.cpp                      |  97 ++++++++++-
+ src/llama-lamq-store.h                        |   6 +
+ src/llama-lamq.cpp                            |  37 ++++-
+ src/llama-lamq.h                              |   1 +
+ 10 files changed, 536 insertions(+), 5 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/lamq_dequant.comp
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/lamq_mul_mat_grp.comp
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+index 802d44b..37e6e51 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -123,6 +123,8 @@ bool ggml_vk_can_use_fwht(const ggml_backend_vk_context * ctx, const ggml_tensor
+ void ggml_vk_fwht(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src, ggml_tensor * dst);
+ bool ggml_vk_lamq_mul_mat_supported(const vk_device& device, const ggml_tensor * dst);
+ void ggml_vk_lamq_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
++bool ggml_vk_lamq_dequant_supported(const vk_device& device, const ggml_tensor * dst);
++void ggml_vk_lamq_dequant(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
+ bool ggml_vk_lamq_rot_supported(const vk_device& device, const ggml_tensor * dst);
+ void ggml_vk_lamq_rot(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
+ void ggml_vk_get_rows(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index d8a04fc..c9e96ce 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1022,6 +1022,8 @@ struct vk_device_struct {
+     vk_pipeline pipeline_fwht_f16[num_fwht_pipelines];
+     uint32_t    fwht_rows_per_wg[num_fwht_pipelines] = {};
+     vk_pipeline pipeline_lamq_mul_mat_vec[3][2][2]; // [ggml_lamq_kind][table is f16][scales are f16]
++    vk_pipeline pipeline_lamq_mul_mat_grp[3][2][2]; // the same with a group table (batches)
++    vk_pipeline pipeline_lamq_dequant[3][2][2];     // the matrix as floats
+     vk_pipeline pipeline_lamq_rot[3];               // signs are f32, f16, i8
+     uint32_t    lamq_rot_n_max = 0;                 // values of a column the rotation shader holds
+     vk_pipeline pipeline_cumsum_f32;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 4e28d2d..6f2b8eb 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4339,6 +4339,24 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         CREATE_LAMQ_MUL_MAT_VEC(GGML_LAMQ_KIND_HT, ht)
+         CREATE_LAMQ_MUL_MAT_VEC(GGML_LAMQ_KIND_LM, lm)
+ #undef CREATE_LAMQ_MUL_MAT_VEC
++#define CREATE_LAMQ_MUL_MAT_GRP(KIND, NAME) \
++        ggml_vk_create_pipeline(device, device->pipeline_lamq_mul_mat_grp[KIND][0][0], "lamq_mul_mat_grp_" #NAME "_f32_f32", lamq_mul_mat_grp_ ## NAME ## _f32_f32_len, lamq_mul_mat_grp_ ## NAME ## _f32_f32_data, "main", 7, sizeof(vk_op_lamq_mul_mat_vec_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true, true, device->subgroup_size); \
++        ggml_vk_create_pipeline(device, device->pipeline_lamq_mul_mat_grp[KIND][0][1], "lamq_mul_mat_grp_" #NAME "_f32_f16", lamq_mul_mat_grp_ ## NAME ## _f32_f16_len, lamq_mul_mat_grp_ ## NAME ## _f32_f16_data, "main", 7, sizeof(vk_op_lamq_mul_mat_vec_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true, true, device->subgroup_size); \
++        ggml_vk_create_pipeline(device, device->pipeline_lamq_mul_mat_grp[KIND][1][0], "lamq_mul_mat_grp_" #NAME "_f16_f32", lamq_mul_mat_grp_ ## NAME ## _f16_f32_len, lamq_mul_mat_grp_ ## NAME ## _f16_f32_data, "main", 7, sizeof(vk_op_lamq_mul_mat_vec_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true, true, device->subgroup_size); \
++        ggml_vk_create_pipeline(device, device->pipeline_lamq_mul_mat_grp[KIND][1][1], "lamq_mul_mat_grp_" #NAME "_f16_f16", lamq_mul_mat_grp_ ## NAME ## _f16_f16_len, lamq_mul_mat_grp_ ## NAME ## _f16_f16_data, "main", 7, sizeof(vk_op_lamq_mul_mat_vec_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true, true, device->subgroup_size);
++        CREATE_LAMQ_MUL_MAT_GRP(GGML_LAMQ_KIND_RTR, rtr)
++        CREATE_LAMQ_MUL_MAT_GRP(GGML_LAMQ_KIND_HT, ht)
++        CREATE_LAMQ_MUL_MAT_GRP(GGML_LAMQ_KIND_LM, lm)
++#undef CREATE_LAMQ_MUL_MAT_GRP
++#define CREATE_LAMQ_DEQUANT(KIND, NAME) \
++        ggml_vk_create_pipeline(device, device->pipeline_lamq_dequant[KIND][0][0], "lamq_dequant_" #NAME "_f32_f32", lamq_dequant_ ## NAME ## _f32_f32_len, lamq_dequant_ ## NAME ## _f32_f32_data, "main", 4, sizeof(vk_op_lamq_mul_mat_vec_push_constants), {1, 1, 1}, {}, 1); \
++        ggml_vk_create_pipeline(device, device->pipeline_lamq_dequant[KIND][0][1], "lamq_dequant_" #NAME "_f32_f16", lamq_dequant_ ## NAME ## _f32_f16_len, lamq_dequant_ ## NAME ## _f32_f16_data, "main", 4, sizeof(vk_op_lamq_mul_mat_vec_push_constants), {1, 1, 1}, {}, 1); \
++        ggml_vk_create_pipeline(device, device->pipeline_lamq_dequant[KIND][1][0], "lamq_dequant_" #NAME "_f16_f32", lamq_dequant_ ## NAME ## _f16_f32_len, lamq_dequant_ ## NAME ## _f16_f32_data, "main", 4, sizeof(vk_op_lamq_mul_mat_vec_push_constants), {1, 1, 1}, {}, 1); \
++        ggml_vk_create_pipeline(device, device->pipeline_lamq_dequant[KIND][1][1], "lamq_dequant_" #NAME "_f16_f16", lamq_dequant_ ## NAME ## _f16_f16_len, lamq_dequant_ ## NAME ## _f16_f16_data, "main", 4, sizeof(vk_op_lamq_mul_mat_vec_push_constants), {1, 1, 1}, {}, 1);
++        CREATE_LAMQ_DEQUANT(GGML_LAMQ_KIND_RTR, rtr)
++        CREATE_LAMQ_DEQUANT(GGML_LAMQ_KIND_HT, ht)
++        CREATE_LAMQ_DEQUANT(GGML_LAMQ_KIND_LM, lm)
++#undef CREATE_LAMQ_DEQUANT
+     }
+     // LAMQ rotation: one workgroup holds a column in shared memory
+     {
+@@ -8529,6 +8547,9 @@ static bool ggml_vk_lamq_word_aligned(const ggml_tensor * t) {
+ // the shader constants of lamq_mul_mat_vec.comp
+ static constexpr uint32_t lamq_mul_mat_vec_rows  = 4;
+ static constexpr uint32_t lamq_mul_mat_vec_chunk = 16;
++// and of lamq_mul_mat_grp.comp
++static constexpr uint32_t lamq_mul_mat_grp_group = 8;
++static constexpr uint32_t lamq_mul_mat_grp_cols  = 4;
+ 
+ bool ggml_vk_lamq_mul_mat_supported(const vk_device& device, const ggml_tensor * dst) {
+     const ggml_tensor * codes  = dst->src[0];
+@@ -8536,11 +8557,18 @@ bool ggml_vk_lamq_mul_mat_supported(const vk_device& device, const ggml_tensor *
+     const ggml_tensor * scales = dst->src[2];
+     const ggml_tensor * table  = dst->src[3];
+     const ggml_tensor * ids    = dst->src[4];
++    const ggml_tensor * groups = dst->src[5];
+ 
+     const int kind = ggml_get_op_params_i32(dst, 0);
+     const int k    = ggml_get_op_params_i32(dst, 1);
+     const int g    = ggml_get_op_params_i32(dst, 2);
+ 
++    // a group table: [8, groups] i32, the result columns by id
++    if (groups && (!ids || groups->type != GGML_TYPE_I32 || !ggml_is_contiguous(groups) || groups->ne[0] != lamq_mul_mat_grp_group ||
++            (uint64_t) groups->ne[1] > device->properties.limits.maxComputeWorkGroupCount[1])) {
++        return false;
++    }
++
+     if (kind < 0 || kind > GGML_LAMQ_KIND_LM) {
+         return false;
+     }
+@@ -8602,9 +8630,13 @@ void ggml_vk_lamq_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, ggm
+     const int g      = ggml_get_op_params_i32(dst, 2);
+     const int log2_K = ggml_get_op_params_i32(dst, 3);
+ 
++    const ggml_tensor * groups = dst->src[5];
++
+     vk_pipeline pipeline = ctx->device->pipeline_lamq_mul_mat_vec[kind][table->type == GGML_TYPE_F16][scales->type == GGML_TYPE_F16];
+     GGML_ASSERT(pipeline != nullptr);
+-    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++    if (!groups) {
++        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++    }
+ 
+     const uint32_t m = (uint32_t)codes->ne[1];
+     const uint32_t n = (uint32_t)x->ne[0];
+@@ -8642,10 +8674,121 @@ void ggml_vk_lamq_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, ggm
+         get_misalign_bytes(ctx, dst) / (uint32_t)sizeof(float),
+     };
+ 
++    if (groups) {
++        // batches: the result columns of an id together (lamq_mul_mat_grp.comp); has_ids is the offset of the table there
++        vk_pipeline pipeline_grp = ctx->device->pipeline_lamq_mul_mat_grp[kind][table->type == GGML_TYPE_F16][scales->type == GGML_TYPE_F16];
++        GGML_ASSERT(pipeline_grp != nullptr);
++        ggml_pipeline_request_descriptor_sets(ctx, pipeline_grp, 1);
++        const vk_subbuffer groups_buf = ggml_vk_tensor_subbuffer(ctx, groups, true);
++        vk_op_lamq_mul_mat_vec_push_constants pc_grp = pc;
++        pc_grp.has_ids = get_misalign_bytes(ctx, groups) / (uint32_t)sizeof(int32_t);
++        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline_grp, { codes_buf, x_buf, scales_buf, table_buf, ids_buf, dst_buf, groups_buf }, pc_grp,
++            { CEIL_DIV(m, lamq_mul_mat_vec_rows), (uint32_t)groups->ne[1], lamq_mul_mat_grp_group / lamq_mul_mat_grp_cols });
++        return;
++    }
++
+     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { codes_buf, x_buf, scales_buf, table_buf, ids_buf, dst_buf }, pc,
+         { CEIL_DIV(m, lamq_mul_mat_vec_rows), n_cols, 1 });
+ }
+ 
++// the shader constants of lamq_dequant.comp
++static constexpr uint32_t lamq_dequant_chunk = 16;
++static constexpr uint32_t lamq_dequant_wg    = 64;
++
++bool ggml_vk_lamq_dequant_supported(const vk_device& device, const ggml_tensor * dst) {
++    const ggml_tensor * codes  = dst->src[0];
++    const ggml_tensor * scales = dst->src[1];
++    const ggml_tensor * table  = dst->src[2];
++
++    const int kind = ggml_get_op_params_i32(dst, 0);
++    const int k    = ggml_get_op_params_i32(dst, 1);
++    const int g    = ggml_get_op_params_i32(dst, 2);
++
++    if (kind < 0 || kind > GGML_LAMQ_KIND_LM) {
++        return false;
++    }
++    for (const ggml_tensor * t : { scales, table }) {
++        if ((t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_F32) || !ggml_is_contiguous(t)) {
++            return false;
++        }
++    }
++    if (device->pipeline_lamq_dequant[kind][table->type == GGML_TYPE_F16][scales->type == GGML_TYPE_F16] == nullptr) {
++        return false;
++    }
++    if (dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(codes)) {
++        return false;
++    }
++    const int64_t n = dst->ne[0];
++    const int64_t m = codes->ne[1];
++    // one matrix, whole chunks of columns, rows as 32-bit words
++    if (codes->ne[2] != 1 || n % lamq_dequant_chunk != 0 || codes->nb[1] % 4 != 0) {
++        return false;
++    }
++    if (kind == GGML_LAMQ_KIND_HT ? (g < 1 || lamq_dequant_chunk % g != 0) : g != 1) {
++        return false;
++    }
++    if (k < 1 || k > 16) {
++        return false;
++    }
++    if ((uint64_t) m > device->properties.limits.maxComputeWorkGroupCount[1]) {
++        return false;
++    }
++    // bit offsets and buffer indices are 32-bit
++    if (n * k > UINT32_MAX || ggml_nbytes(codes) / 4 > UINT32_MAX || ggml_nelements(dst) > UINT32_MAX) {
++        return false;
++    }
++    if (!ggml_vk_lamq_word_aligned(codes)) {
++        return false;
++    }
++    return true;
++}
++
++void ggml_vk_lamq_dequant(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
++    const ggml_tensor * codes  = dst->src[0];
++    const ggml_tensor * scales = dst->src[1];
++    const ggml_tensor * table  = dst->src[2];
++
++    const int kind   = ggml_get_op_params_i32(dst, 0);
++    const int k      = ggml_get_op_params_i32(dst, 1);
++    const int g      = ggml_get_op_params_i32(dst, 2);
++    const int log2_K = ggml_get_op_params_i32(dst, 3);
++
++    vk_pipeline pipeline = ctx->device->pipeline_lamq_dequant[kind][table->type == GGML_TYPE_F16][scales->type == GGML_TYPE_F16];
++    GGML_ASSERT(pipeline != nullptr);
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++
++    const uint32_t m = (uint32_t)codes->ne[1];
++    const uint32_t n = (uint32_t)dst->ne[0];
++
++    const vk_subbuffer codes_buf  = ggml_vk_tensor_subbuffer(ctx, codes, true);
++    const vk_subbuffer scales_buf = ggml_vk_tensor_subbuffer(ctx, scales, true);
++    const vk_subbuffer table_buf  = ggml_vk_tensor_subbuffer(ctx, table, true);
++    const vk_subbuffer dst_buf    = ggml_vk_tensor_subbuffer(ctx, dst, true);
++
++    GGML_ASSERT(get_misalign_bytes(ctx, codes) % 4 == 0);
++
++    const vk_op_lamq_mul_mat_vec_push_constants pc = {
++        m,
++        n,
++        (uint32_t)(codes->nb[1] / 4),
++        (uint32_t)k,
++        (uint32_t)g,
++        (uint32_t)(32 - log2_K),
++        1u,
++        0u,
++        1u,
++        get_misalign_bytes(ctx, codes) / 4,
++        0u,
++        get_misalign_bytes(ctx, scales) / (uint32_t)ggml_type_size(scales->type),
++        get_misalign_bytes(ctx, table) / (uint32_t)ggml_type_size(table->type),
++        0u,
++        get_misalign_bytes(ctx, dst) / (uint32_t)sizeof(float),
++    };
++
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { codes_buf, scales_buf, table_buf, dst_buf }, pc,
++        { CEIL_DIV(n / lamq_dequant_chunk, lamq_dequant_wg), m, 1 });
++}
++
+ static int ggml_vk_lamq_rot_pipeline_idx(ggml_type signs_type) {
+     switch (signs_type) {
+         case GGML_TYPE_F32: return 0;
+@@ -15177,6 +15320,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+ 
+         break;
+ 
++    case GGML_OP_LAMQ_DEQUANT:
++        ggml_vk_lamq_dequant(ctx, compute_ctx, node);
++
++        break;
+     case GGML_OP_LAMQ_ROT:
+         ggml_vk_lamq_rot(ctx, compute_ctx, node);
+ 
+@@ -18546,6 +18693,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+             return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && op->src[0]->ne[0] == 64;
+         case GGML_OP_LAMQ_MUL_MAT:
+             return ggml_vk_lamq_mul_mat_supported(device, op);
++        case GGML_OP_LAMQ_DEQUANT:
++            return ggml_vk_lamq_dequant_supported(device, op);
+         case GGML_OP_LAMQ_ROT:
+             return ggml_vk_lamq_rot_supported(device, op);
+         case GGML_OP_LIGHTNING_INDEXER:
+@@ -19207,6 +19356,11 @@ std::string vk_perf_logger::get_node_fusion_name(const ggml_tensor * node, const
+     if (fusion_name) {
+         fusion_str = fusion_name + std::string(" ");
+     }
++    if (node->op == GGML_OP_LAMQ_MUL_MAT) {
++        // rows, columns of a matrix, result columns; ids / grp: experts, without and with a group table
++        return fusion_str + "LAMQ_MUL_MAT m=" + std::to_string(node->src[0]->ne[1]) + " n=" + std::to_string(node->src[1]->ne[0]) +
++            " cols=" + std::to_string(node->ne[1] * node->ne[2]) + (node->src[5] ? " grp" : node->src[4] ? " ids" : "");
++    }
+     if (node->op == GGML_OP_UNARY) {
+         return fusion_str + ggml_unary_op_name(ggml_get_unary_op(node));
+     }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/lamq_dequant.comp b/ggml/src/ggml-vulkan/vulkan-shaders/lamq_dequant.comp
+new file mode 100644
+index 0000000..cfd2f4b
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/lamq_dequant.comp
+@@ -0,0 +1,82 @@
++#version 450
++
++// A LAMQ packed matrix as floats (GGML_OP_LAMQ_DEQUANT): d[r, j] = table[index of (r, j)] * scale[r].
++// The rows and formats are those of lamq_mul_mat_vec.comp. One invocation writes CHUNK weights of a row.
++// For batches: the result is the first operand of an ordinary mat-mat.
++
++#extension GL_EXT_control_flow_attributes : enable
++#extension GL_EXT_shader_16bit_storage : require
++
++#define LAMQ_RTR 0
++#define LAMQ_HT  1
++#define LAMQ_LM  2
++
++#define CHUNK 16
++
++layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++
++layout(push_constant) uniform parameter
++{
++    uint m;             // rows of the matrix
++    uint n;             // columns, a multiple of CHUNK
++    uint row_words;     // 32-bit words between two rows
++    uint k;             // bits per weight
++    uint g;             // weights per state (HT), divides CHUNK
++    uint hash_shift;    // 32 - log2(table rows) (HT)
++    uint n_slots;       // unused
++    uint has_ids;       // unused
++    uint x_div;         // unused
++    uint codes_offset;
++    uint x_offset;      // unused
++    uint scales_offset;
++    uint table_offset;
++    uint ids_offset;    // unused
++    uint d_offset;
++};
++
++layout(binding = 0, std430) readonly buffer A { uint data_codes[]; };
++layout(binding = 1, std430) readonly buffer S { SCALE_TYPE data_scales[]; };
++layout(binding = 2, std430) readonly buffer T { TABLE_TYPE data_table[]; };
++layout(binding = 3, std430) writeonly buffer D { float data_d[]; };
++
++// the 32 bits of a row starting at bit bp
++uint row_bits(const uint row_base, const uint bp) {
++    const uint wi  = bp >> 5;
++    const uint off = bp & 31u;
++    const uint lo  = data_codes[row_base + wi];
++    const uint hi  = (wi + 1u < row_words) ? data_codes[row_base + wi + 1u] : 0u;
++    return off == 0u ? lo : ((lo >> off) | (hi << (32u - off)));
++}
++
++void main() {
++    const uint c   = gl_GlobalInvocationID.x * CHUNK;
++    const uint row = gl_GlobalInvocationID.y;
++    if (c >= n || row >= m) {
++        return;
++    }
++
++    const uint  row_base = codes_offset + row * row_words;
++    const float scale    = float(data_scales[scales_offset + row]);
++    const uint  d_base   = d_offset + row * n + c;
++
++#if LAMQ_KIND == LAMQ_RTR
++    [[unroll]] for (uint t = 0; t < CHUNK; t++) {
++        const uint state = row_bits(row_base, (n - 1u - (c + t)) * k) & 4095u;
++        data_d[d_base + t] = float(data_table[table_offset + state]) * scale;
++    }
++#elif LAMQ_KIND == LAMQ_HT
++    for (uint t = 0; t < CHUNK; t += g) {
++        const uint state = row_bits(row_base, (n - (c + t) - g) * k) & 4095u;
++        const uint idx   = ((state * 0x9E3779B1u) >> hash_shift) * g;
++        for (uint i = 0; i < g; i++) {
++            data_d[d_base + t + i] = float(data_table[table_offset + idx + i]) * scale;
++        }
++    }
++#else
++    const uint mask = (1u << k) - 1u;
++    [[unroll]] for (uint t = 0; t < CHUNK; t++) {
++        const uint idx = row_bits(row_base, (c + t) * k) & mask;
++        data_d[d_base + t] = float(data_table[table_offset + idx]) * scale;
++    }
++#endif
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/lamq_mul_mat_grp.comp b/ggml/src/ggml-vulkan/vulkan-shaders/lamq_mul_mat_grp.comp
+new file mode 100644
+index 0000000..a28edef
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/lamq_mul_mat_grp.comp
+@@ -0,0 +1,154 @@
++#version 450
++
++// Mat-mat with LAMQ packed matrices for batches (GGML_OP_LAMQ_MUL_MAT with a group table in src[5]).
++//
++// The rows, formats and sums are those of lamq_mul_mat_vec.comp. Here a workgroup computes ROWS result rows
++// for COLS result columns that use the same slot: each weight is decoded once and multiplied with COLS
++// activations. A group of the table is GROUP result columns of one id (-1 after the last, filled from the
++// front; a group that starts with -1 is unused); workgroup z takes COLS of them. Every result column is in
++// exactly one group, so every result is written.
++
++#extension GL_EXT_control_flow_attributes : enable
++#extension GL_EXT_shader_16bit_storage : require
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++
++#define LAMQ_RTR 0
++#define LAMQ_HT  1
++#define LAMQ_LM  2
++
++#define ROWS  4
++#define CHUNK 16
++#define GROUP 8
++#ifndef COLS
++#define COLS  4
++#endif
++
++layout(constant_id = 0) const uint BLOCK_SIZE = 32; // the subgroup size
++
++layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
++
++layout(push_constant) uniform parameter
++{
++    uint m;             // rows of a matrix
++    uint n;             // columns, a multiple of CHUNK
++    uint row_words;     // 32-bit words between two rows
++    uint k;             // bits per weight
++    uint g;             // weights per state (HT), divides CHUNK
++    uint hash_shift;    // 32 - log2(table rows) (HT)
++    uint n_slots;       // matrices in the codes tensor
++    uint groups_offset;
++    uint x_div;         // result column p reads activation column p / x_div
++    uint codes_offset;
++    uint x_offset;
++    uint scales_offset;
++    uint table_offset;
++    uint ids_offset;
++    uint d_offset;
++};
++
++layout(binding = 0, std430) readonly buffer A { uint data_codes[]; };
++layout(binding = 1, std430) readonly buffer B { float data_x[]; };
++layout(binding = 2, std430) readonly buffer S { SCALE_TYPE data_scales[]; };
++layout(binding = 3, std430) readonly buffer T { TABLE_TYPE data_table[]; };
++layout(binding = 4, std430) readonly buffer I { int data_ids[]; };
++layout(binding = 5, std430) writeonly buffer D { float data_d[]; };
++layout(binding = 6, std430) readonly buffer G { int data_groups[]; };
++
++// the 32 bits of a row starting at bit bp
++uint row_bits(const uint row_base, const uint bp) {
++    const uint wi  = bp >> 5;
++    const uint off = bp & 31u;
++    const uint lo  = data_codes[row_base + wi];
++    const uint hi  = (wi + 1u < row_words) ? data_codes[row_base + wi + 1u] : 0u;
++    return off == 0u ? lo : ((lo >> off) | (hi << (32u - off)));
++}
++
++void main() {
++    const uint lane = gl_SubgroupInvocationID;
++    const uint row0 = gl_WorkGroupID.x * ROWS;
++    const uint grp  = groups_offset + gl_WorkGroupID.y * GROUP + gl_WorkGroupID.z * COLS;
++
++    int cols[COLS];
++    [[unroll]] for (uint i = 0; i < COLS; i++) {
++        cols[i] = data_groups[grp + i];
++    }
++    if (cols[0] < 0) {
++        return;
++    }
++
++    const int id = data_ids[ids_offset + uint(cols[0])];
++    if (id < 0 || uint(id) >= n_slots) {
++        // no matrix for these columns: zeros
++        if (lane < ROWS && row0 + lane < m) {
++            [[unroll]] for (uint i = 0; i < COLS; i++) {
++                if (cols[i] >= 0) {
++                    data_d[d_offset + uint(cols[i]) * m + row0 + lane] = 0.0;
++                }
++            }
++        }
++        return;
++    }
++    const uint slot_row0 = uint(id) * m + row0;
++
++    // a missing column reads the activation of the first one, its sums are not stored
++    uint x_base[COLS];
++    [[unroll]] for (uint i = 0; i < COLS; i++) {
++        x_base[i] = x_offset + (uint(cols[i] >= 0 ? cols[i] : cols[0]) / x_div) * n;
++    }
++
++    float acc[ROWS * COLS];
++    [[unroll]] for (uint r = 0; r < ROWS * COLS; r++) {
++        acc[r] = 0.0;
++    }
++
++    for (uint c = lane * CHUNK; c < n; c += BLOCK_SIZE * CHUNK) {
++        float x[COLS * CHUNK];
++        [[unroll]] for (uint i = 0; i < COLS; i++) {
++            [[unroll]] for (uint t = 0; t < CHUNK; t++) {
++                x[i * CHUNK + t] = data_x[x_base[i] + c + t];
++            }
++        }
++        [[unroll]] for (uint r = 0; r < ROWS; r++) {
++            // rows past the end repeat the last row, their sums are not stored
++            const uint row_base = codes_offset + min(slot_row0 + r, uint(id) * m + m - 1u) * row_words;
++            float w[CHUNK];
++#if LAMQ_KIND == LAMQ_RTR
++            [[unroll]] for (uint t = 0; t < CHUNK; t++) {
++                const uint state = row_bits(row_base, (n - 1u - (c + t)) * k) & 4095u;
++                w[t] = float(data_table[table_offset + state]);
++            }
++#elif LAMQ_KIND == LAMQ_HT
++            for (uint t = 0; t < CHUNK; t += g) {
++                const uint state = row_bits(row_base, (n - (c + t) - g) * k) & 4095u;
++                const uint idx   = ((state * 0x9E3779B1u) >> hash_shift) * g;
++                for (uint i = 0; i < g; i++) {
++                    w[t + i] = float(data_table[table_offset + idx + i]);
++                }
++            }
++#else
++            const uint mask = (1u << k) - 1u;
++            [[unroll]] for (uint t = 0; t < CHUNK; t++) {
++                const uint idx = row_bits(row_base, (c + t) * k) & mask;
++                w[t] = float(data_table[table_offset + idx]);
++            }
++#endif
++            [[unroll]] for (uint i = 0; i < COLS; i++) {
++                float a = 0.0;
++                [[unroll]] for (uint t = 0; t < CHUNK; t++) {
++                    a += w[t] * x[i * CHUNK + t];
++                }
++                acc[r * COLS + i] += a;
++            }
++        }
++    }
++
++    [[unroll]] for (uint r = 0; r < ROWS; r++) {
++        [[unroll]] for (uint i = 0; i < COLS; i++) {
++            const float sum = subgroupAdd(acc[r * COLS + i]);
++            if (lane == 0u && row0 + r < m && cols[i] >= 0) {
++                data_d[d_offset + uint(cols[i]) * m + row0 + r] = sum * float(data_scales[scales_offset + slot_row0 + r]);
++            }
++        }
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 358ec47..8748b31 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1116,6 +1116,10 @@ void process_shaders() {
+             for (const auto & scales : std::vector<std::pair<std::string, std::string>>{{"f32", "float"}, {"f16", "float16_t"}}) {
+                 string_to_spv("lamq_mul_mat_vec_" + kind.first + "_" + table.first + "_" + scales.first, "lamq_mul_mat_vec.comp",
+                     {{"LAMQ_KIND", kind.second}, {"TABLE_TYPE", table.second}, {"SCALE_TYPE", scales.second}});
++                string_to_spv("lamq_dequant_" + kind.first + "_" + table.first + "_" + scales.first, "lamq_dequant.comp",
++                    {{"LAMQ_KIND", kind.second}, {"TABLE_TYPE", table.second}, {"SCALE_TYPE", scales.second}});
++                string_to_spv("lamq_mul_mat_grp_" + kind.first + "_" + table.first + "_" + scales.first, "lamq_mul_mat_grp.comp",
++                    {{"LAMQ_KIND", kind.second}, {"TABLE_TYPE", table.second}, {"SCALE_TYPE", scales.second}});
+             }
+         }
+     }
+diff --git a/src/llama-lamq-store.cpp b/src/llama-lamq-store.cpp
+index ddeb933..e07985b 100644
+--- a/src/llama-lamq-store.cpp
++++ b/src/llama-lamq-store.cpp
+@@ -22,6 +22,15 @@ namespace {
+ 
+ constexpr int64_t k_align = 4096;
+ 
++// group tables (lamq_mul_mat_grp.comp): the result columns of a batch by expert, k_group to a group
++constexpr int64_t k_group      = 8;
++constexpr int64_t k_groups_ids = 8 * 4096; // the largest lookup that gets a table
++constexpr int64_t k_groups_min = 32;       // the smallest: a single token keeps the mat-vec path
++
++int64_t n_groups(int64_t n_ids, int64_t n_expert) {
++    return (n_ids + k_group - 1) / k_group + std::min(n_ids, n_expert);
++}
++
+ // codes, scales, table, signs_in, signs_out
+ enum { C_CODES = 0, C_SCALES = 1, C_TABLE = 2, C_SIGNS_IN = 3, C_SIGNS_OUT = 4, C_COUNT = 5 };
+ 
+@@ -58,6 +67,8 @@ struct layer_state {
+     int          fd = -1;
+     int64_t      n_expert = 0;
+     ggml_tensor * identity = nullptr; // host i32 [1, n_expert]: 0, 1, ...
++    ggml_tensor * groups   = nullptr; // host i32 [k_group, k_groups_cap]: the group table of the last lookup
++    int64_t      groups_n  = -1;      // the ids of the lookup `groups` was made for, -1: none since the last copy
+     uint64_t     evictions = 0;
+     std::vector<slab_state> slabs;
+ };
+@@ -213,7 +224,39 @@ struct llama_lamq_store::impl {
+     std::vector<int32_t>  uniq;
+     std::vector<int32_t>  need;
+ 
++    bool use_groups = true;
++    std::vector<int32_t> grp_count, grp_next;
++
++    // the result columns 0..n of a lookup by expert, for lamq_mul_mat_grp.comp
++    void make_groups(layer_state & l, const int32_t * sel, size_t n) {
++        l.groups_n = -1;
++        if (l.groups == nullptr || (int64_t) n < k_groups_min || (int64_t) n > k_groups_ids) {
++            return;
++        }
++        const int64_t n_grp = n_groups((int64_t) n, l.n_expert);
++        int32_t * out = (int32_t *) l.groups->data;
++        std::fill(out, out + n_grp * k_group, -1);
++        // the first group of each expert, then its columns in order
++        grp_count.assign((size_t) l.n_expert, 0);
++        for (size_t p = 0; p < n; ++p) {
++            grp_count[sel[p]]++;
++        }
++        grp_next.assign((size_t) l.n_expert, 0);
++        int64_t at = 0;
++        for (int64_t e = 0; e < l.n_expert; ++e) {
++            grp_next[e] = (int32_t) (at * k_group);
++            at += (grp_count[e] + k_group - 1) / k_group;
++        }
++        GGML_ASSERT(at <= n_grp);
++        for (size_t p = 0; p < n; ++p) {
++            out[grp_next[sel[p]]++] = (int32_t) p;
++        }
++        l.groups_n = (int64_t) n;
++    }
++
+     impl(bool direct_io, bool no_alloc) : direct_io(direct_io), no_alloc(no_alloc) {
++        const char * env_groups = getenv("LLAMA_LAMQ_GROUPS");
++        use_groups = !(env_groups && atoi(env_groups) == 0);
+         const char * env = getenv("LLAMA_LAMQ_IO_THREADS");
+         pool = std::make_unique<io_pool>(env ? atoi(env) : 4);
+     }
+@@ -319,6 +362,8 @@ struct llama_lamq_store::impl {
+         st.lookups++;
+         tick++;
+ 
++        make_groups(l, sel, n);
++
+         const bool in_batch = batch(l, (int64_t) n);
+         if (in_batch) {
+             st.batch_lookups++;
+@@ -519,6 +564,39 @@ int32_t llama_lamq_store::add_scratch(ggml_tensor * const tensors[5], ggml_tenso
+     return (int32_t) pimpl->scratches.size() - 1;
+ }
+ 
++ggml_tensor * llama_lamq_store::build_groups(ggml_context * ctx, llama_lamq_lookups & lookups, int32_t layer, const ggml_tensor * ids) const {
++    GGML_ASSERT(layer >= 0 && layer < (int32_t) pimpl->layers.size());
++    const auto key = std::make_pair(ids, layer);
++    for (const auto & m : lookups.groups) {
++        if (m.first == key) {
++            return m.second;
++        }
++    }
++    const layer_state & l = *pimpl->layers[layer];
++    const int64_t n_ids = ggml_nelements(ids);
++    ggml_backend_buffer_t slab_buf = l.slabs[0].slot_map->buffer;
++
++    ggml_tensor * res = nullptr;
++    // only for slabs on a device: the table reaches it through the scheduler's copy callback
++    if (l.groups != nullptr && n_ids >= k_groups_min && n_ids <= k_groups_ids && slab_buf != nullptr && !ggml_backend_buffer_is_host(slab_buf)) {
++        ggml_backend_t backend = nullptr;
++        for (int i = 0; i < ggml_backend_sched_get_n_backends(lookups.sched) && backend == nullptr; ++i) {
++            ggml_backend_t b = ggml_backend_sched_get_backend(lookups.sched, i);
++            if (ggml_backend_supports_buft(b, ggml_backend_buffer_get_type(slab_buf))) {
++                backend = b;
++            }
++        }
++        GGML_ASSERT(backend != nullptr); // build_lookup has found it
++        // one copy to the device per compute: this node starts a split, after the split of the lookup, and
++        // the matmuls read its result
++        res = ggml_cont(ctx, ggml_view_2d(ctx, l.groups, k_group, n_groups(n_ids, l.n_expert), l.groups->nb[1], 0));
++        ggml_format_name(res, "lamq_store_groups-%d", layer);
++        ggml_backend_sched_set_tensor_backend(lookups.sched, res, backend);
++    }
++    lookups.groups.emplace_back(key, res);
++    return res;
++}
++
+ bool llama_lamq_store::batch(int32_t layer, int64_t n_ids) const {
+     GGML_ASSERT(layer >= 0 && layer < (int32_t) pimpl->layers.size());
+     return pimpl->batch(*pimpl->layers[layer], n_ids);
+@@ -533,7 +611,7 @@ void llama_lamq_store::finish() {
+ 
+     // the lookup tensors: host weights, so that the scheduler copies them to the device through the copy callback
+     ggml_init_params params = {
+-        /*.mem_size   =*/ ggml_tensor_overhead() * pimpl->layers.size(),
++        /*.mem_size   =*/ ggml_tensor_overhead() * pimpl->layers.size() * 2,
+         /*.mem_buffer =*/ NULL,
+         /*.no_alloc   =*/ true,
+     };
+@@ -542,6 +620,10 @@ void llama_lamq_store::finish() {
+     for (auto & l : pimpl->layers) {
+         l->identity = ggml_new_tensor_2d(pimpl->ctx.get(), GGML_TYPE_I32, 1, l->n_expert);
+         ggml_format_name(l->identity, "lamq.store.%d", l->id);
++        if (pimpl->use_groups) {
++            l->groups = ggml_new_tensor_2d(pimpl->ctx.get(), GGML_TYPE_I32, k_group, n_groups(k_groups_ids, l->n_expert));
++            ggml_format_name(l->groups, "lamq.store.groups.%d", l->id);
++        }
+     }
+     pimpl->buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(pimpl->ctx.get(), ggml_backend_cpu_buffer_type()));
+     if (!pimpl->buf) {
+@@ -647,6 +729,19 @@ bool llama_lamq_store::copy(ggml_backend_t backend, const ggml_tensor * src, ggm
+             l = cand.get();
+             break;
+         }
++        if (cand->groups != nullptr && cand->groups == src->view_src) {
++            // the group table of the layer's lookup, which this compute has served (the lookup is an earlier node
++            // than the matmuls that read the table, and the scheduler copies host weights in that order)
++            std::lock_guard<std::mutex> lock(pimpl->mutex);
++            const int64_t want = cand->groups_n < 0 ? -1 : n_groups(cand->groups_n, cand->n_expert) * k_group * (int64_t) sizeof(int32_t);
++            if (want != (int64_t) ggml_nbytes(dst)) {
++                GGML_ABORT("lamq store: layer %d: the group table of a batch is read before its lookup (table for %" PRId64 " ids, %zu bytes asked)",
++                        cand->id, cand->groups_n, ggml_nbytes(dst));
++            }
++            ggml_backend_tensor_set_async(backend, dst, cand->groups->data, 0, ggml_nbytes(dst));
++            cand->groups_n = -1;
++            return true;
++        }
+     }
+     if (l == nullptr) {
+         return false;
+diff --git a/src/llama-lamq-store.h b/src/llama-lamq-store.h
+index b2c410e..7d982af 100644
+--- a/src/llama-lamq-store.h
++++ b/src/llama-lamq-store.h
+@@ -110,6 +110,12 @@ public:
+     // scratch parts of the layer's weights (llama_lamq_part::x_*)
+     bool batch(int32_t layer, int64_t n_ids) const;
+ 
++    // the group table of the layer's lookup of n_ids ids, for the matmuls of slabs on a device (src[5] of
++    // GGML_OP_LAMQ_MUL_MAT): i32 [8, groups], the result columns by expert. nullptr: no table (a single token,
++    // slabs in host memory, LLAMA_LAMQ_GROUPS=0)
++    // ids: what build_lookup returned (one table per lookup and graph)
++    ggml_tensor * build_groups(ggml_context * ctx, llama_lamq_lookups & lookups, int32_t layer, const ggml_tensor * ids) const;
++
+     // the most distinct experts one lookup may select (INT64_MAX: any number)
+     int64_t max_experts() const;
+ 
+diff --git a/src/llama-lamq.cpp b/src/llama-lamq.cpp
+index 8820f11..00e8e42 100644
+--- a/src/llama-lamq.cpp
++++ b/src/llama-lamq.cpp
+@@ -42,6 +42,26 @@ static ggml_tensor * lamq_get_rows0(ggml_context * ctx, ggml_tensor * x, ggml_te
+     return ggml_cont(ctx, ggml_transpose(ctx, res));
+ }
+ 
++// A batch of n_cols activations through the packed rows of a dense matrix: on a device the mat-vec kernel decodes
++// every weight once per column, so from a few columns on it is cheaper to decode the rows to floats once and
++// to use the backend's mat-mat. The floats live in the compute buffer for that one node (at most 96 MiB here;
++// the buckets of a large head stay packed). The CPU kernel already decodes a row once for all columns.
++// LLAMA_LAMQ_BATCH_DEQUANT: the fewest columns (default 16; 0: never).
++static bool lamq_batch_dequant(const llama_lamq_part & p, int64_t n, int64_t n_cols) {
++    static const int64_t min_cols = [] {
++        const char * env = getenv("LLAMA_LAMQ_BATCH_DEQUANT");
++        return env ? (int64_t) atoll(env) : (int64_t) 16;
++    }();
++    if (min_cols <= 0 || n_cols < min_cols || p.codes == nullptr || p.codes->ne[2] != 1) {
++        return false;
++    }
++    if (p.codes->buffer == nullptr || ggml_backend_buffer_is_host(p.codes->buffer)) {
++        return false;
++    }
++    const int64_t m = p.codes->ne[1];
++    return m <= 32768 && m * n * (int64_t) sizeof(float) <= 96ll * 1024 * 1024;
++}
++
+ ggml_tensor * llama_lamq_build_mm(
+         ggml_context * ctx,
+         const llama_lamq_weight & w,
+@@ -65,9 +85,15 @@ ggml_tensor * llama_lamq_build_mm(
+     for (const llama_lamq_part & p : w.parts) {
+         GGML_ASSERT(p.slot_map == nullptr && p.signs_out == nullptr);
+         ggml_tensor * x_p = p.signs_in ? lamq_rot(ctx, x, p.signs_in, nullptr, GGML_LAMQ_ROT_IN) : x_rot;
+-        ggml_tensor * y_p = p.dense
+-            ? ggml_mul_mat(ctx, p.dense, x_p)
+-            : ggml_lamq_mul_mat(ctx, p.codes, x_p, p.scales, p.table, nullptr, p.fmt);
++        ggml_tensor * y_p;
++        if (p.dense) {
++            y_p = ggml_mul_mat(ctx, p.dense, x_p);
++        } else if (lamq_batch_dequant(p, n, n_cols)) {
++            // a batch on a device: the rows as floats once, then an ordinary mat-mat
++            y_p = ggml_mul_mat(ctx, ggml_lamq_dequant(ctx, p.codes, p.scales, p.table, p.fmt, n), x_p);
++        } else {
++            y_p = ggml_lamq_mul_mat(ctx, p.codes, x_p, p.scales, p.table, nullptr, p.fmt);
++        }
+         res = res ? ggml_concat(ctx, res, y_p, 0) : y_p;
+     }
+ 
+@@ -182,6 +208,11 @@ ggml_tensor * llama_lamq_build_mm_id(
+             y_p = ggml_mul_mat_id(ctx, p.dense, x_p, slots0);
+         } else {
+             y_p = ggml_lamq_mul_mat(ctx, p.codes, x_p, p.scales, p.table, slots, p.fmt);
++            if (w.store && ids_flat) {
++                // a batch: the result columns by expert, so that a device decodes each weight once for all the
++                // columns of an expert (the table is by expert id, the same for every part; the CPU ignores it)
++                y_p->src[5] = w.store->build_groups(ctx, *lookups, w.store_layer, ids_flat);
++            }
+         }
+         if (p.signs_out) {
+             y_p = lamq_rot(ctx, y_p, p.signs_out, slots, GGML_LAMQ_ROT_OUT);
+diff --git a/src/llama-lamq.h b/src/llama-lamq.h
+index d81265e..c949bd2 100644
+--- a/src/llama-lamq.h
++++ b/src/llama-lamq.h
+@@ -75,6 +75,7 @@ struct llama_lamq_weight {
+ struct llama_lamq_lookups {
+     ggml_backend_sched_t sched = nullptr; // the scheduler that will run the graph
+     std::vector<std::pair<std::pair<const ggml_tensor *, int32_t>, ggml_tensor *>> made; // (ids, layer) -> looked-up ids
++    std::vector<std::pair<std::pair<const ggml_tensor *, int32_t>, ggml_tensor *>> groups; // (looked-up ids, layer) -> group table
+ };
+ 
+ // a token embedding whose rows are decoded on the host, one per token

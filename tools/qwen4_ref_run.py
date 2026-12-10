@@ -114,6 +114,10 @@ def wrap(layer_idx, mlp):
 
 
 HEAD_ROWS = 8192
+# buckets up to this many rows are also computed whole in the first forward and compared bit for bit, with one
+# log line per bucket. The whole-bucket call takes about 24 bytes per weight for a moment: 16,384 rows fit beside
+# the model in 5 GB; REF_HEAD_CHECK_ROWS=32768 adds the rtr4 bucket (about 1.6 GB more, so only with room).
+HEAD_CHECK_ROWS = int(os.environ.get("REF_HEAD_CHECK_ROWS", "16384"))
 
 
 def head_chunked(x, check_rows=0):
@@ -132,14 +136,18 @@ def head_chunked(x, check_rows=0):
         codes = bk["codes"].reshape(rows, -1)
         scales = bk["scales"]
         assert scales.shape[0] == rows, (fmt, tuple(scales.shape), rows)
-        check = rows <= check_rows  # buckets up to this size: two chunks against the whole-bucket call
-        step = max(1, rows // 2 + 1) if check else HEAD_ROWS
+        check = rows <= check_rows  # buckets up to this size: the chunks against the whole-bucket call
+        # a checked bucket is cut as the others are (HEAD_ROWS), or in two if it is smaller than one chunk
+        step = HEAD_ROWS if rows > HEAD_ROWS else (max(1, rows // 2 + 1) if check else HEAD_ROWS)
         parts = [q4._packed_matvec_or_matmul(x2, fmt, codes[r:r + step], scales[r:r + step], bk.get("lut"), min(step, rows - r), head.D,
                                              s_in=bk.get("s_in")).float() for r in range(0, rows, step)]
         y = torch.cat(parts, dim=-1)
         if check:
             whole = q4._packed_matvec_or_matmul(x2, fmt, bk["codes"], scales, bk.get("lut"), rows, head.D, s_in=bk.get("s_in")).float()
             assert torch.equal(y, whole), f"head bucket {fmt} with {rows} rows: chunked decode differs"
+        if check_rows > 0:
+            print(f"head bucket {fmt}, {rows} rows, {len(parts)} chunk(s): "
+                  + ("equal bit for bit to the whole-bucket call" if check else f"not checked (over {check_rows} rows)"), flush=True)
         logits[:, bk["rows"]] = y
     return logits.reshape(*orig, head.V)
 
@@ -155,7 +163,7 @@ for name in names.split(","):
     t1 = time.time()
     with torch.no_grad():
         _, h_final = m.forward(torch.tensor([ids]), return_hidden=True, logits_mode="none")
-        logits = head_chunked(h_final, check_rows=16384 if not checked else 0).detach().float().numpy()[0]
+        logits = head_chunked(h_final, check_rows=HEAD_CHECK_ROWS if not checked else 0).detach().float().numpy()[0]
         checked = True
     dt = time.time() - t1
     assert sorted(rec) == list(range(n_layer)), f"routing recorded for layers {sorted(rec)}"
