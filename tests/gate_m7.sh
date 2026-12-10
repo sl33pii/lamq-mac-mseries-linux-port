@@ -48,21 +48,27 @@ fail=0
 check() { if [ "$1" -eq 0 ]; then echo "PASS: $2"; else echo "FAIL: $2"; fail=1; fi; }
 free_gb() { df -BG --output=avail /home | tail -1 | tr -dc 0-9; }
 store() { grep -a "lamq store: lookups" "$1" | tail -1 | sed 's/.*lamq store: //'; }
-# adds_up <log> <what>: hot hits + cache hits + misses = calls. Without batch lookups calls = 16 x lookups; a
-# batch lookup (M9a: a prompt batch, the sweep) carries more than 16 ids, so with them calls > 16 x lookups.
+# adds_up <log> <what>: hot hits + cache hits + misses = calls. Every lookup counts 2 calls per distinct expert
+# (the layer's 2 weights), so without batch lookups calls = 16 x lookups (one token, 8 experts). A batch lookup
+# (M9a: a prompt batch, the sweep) carries more ids, 8 to 256 distinct experts, and the store does not print the
+# calls of its batch lookups. With them the check is a range: calls less 16 for every single lookup is even and
+# between 16 and 512 per batch lookup. (The few single lookups of the two-token warmup can count up to 32;
+# their surplus stays in that remainder.)
 # The counters are read from the part of the line before "; batches:", which has its own lookups and misses.
 cnt() { store "$1" | sed 's/; batches:.*//' | sed -n "s/.*$2 = \([0-9]*\).*/\1/p"; }
 adds_up() {
-    local c h k m l b ok
+    local c h k m l b r ok
     l="$(cnt "$1" lookups)"; c="$(cnt "$1" calls)"; h="$(cnt "$1" "hot hits")"; k="$(cnt "$1" "cache hits")"; m="$(cnt "$1" misses)"
     b="$(store "$1" | sed -n 's/.*; batches: lookups = \([0-9]*\).*/\1/p')"; b="${b:-0}"
     ok=1
     if [ -n "$c" ] && [ "$c" -gt 0 ] && [ $((h + k + m)) -eq "$c" ]; then
         if [ "$b" -eq 0 ]; then [ $((16 * l)) -eq "$c" ] && ok=0
-        else [ "$b" -le "$l" ] && [ $((16 * (l - b))) -lt "$c" ] && [ $((16 * l)) -lt "$c" ] && ok=0; fi
+        else r=$((c - 16 * (l - b)))
+             [ "$b" -le "$l" ] && [ $((r % 2)) -eq 0 ] && [ "$r" -ge $((16 * b)) ] && [ "$r" -le $((512 * b)) ] && ok=0; fi
     fi
+    [ -n "$c" ] && [ -n "$l" ] && r=$((c - 16 * (l - b)))
     if [ "$b" -eq 0 ]; then check $ok "$2 store: hot hits ${h:-?} + cache hits ${k:-?} + misses ${m:-?} = calls ${c:-?} = 16 x lookups ${l:-?}"
-    else check $ok "$2 store: hot hits ${h:-?} + cache hits ${k:-?} + misses ${m:-?} = calls ${c:-?} > 16 x lookups ${l:-?} ($b of them batch lookups)"; fi
+    else check $ok "$2 store: hot hits ${h:-?} + cache hits ${k:-?} + misses ${m:-?} = calls ${c:-?} = 16 x $((l - b)) single lookups + ${r:-?} for $b batch lookups (even, 16 to 512 each)"; fi
 }
 temp() { sensors macsmc_hwmon-isa-0000 2>/dev/null | grep Tp0 | awk '{print $4}' | tr -d '+°C' | sort -n | tail -1; }
 
