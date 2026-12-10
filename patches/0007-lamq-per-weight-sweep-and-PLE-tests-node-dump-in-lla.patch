@@ -1,0 +1,652 @@
+From b2cb623e13fbfdfc663180bbc823969c676b1ce7 Mon Sep 17 00:00:00 2001
+From: sl33pii <45739759+sl33pii@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 02:09:22 -0300
+Subject: [PATCH 7/7] lamq: per-weight sweep and PLE tests, node dump in
+ llama-lamq-logits
+
+test-lamq-sweep runs every packed weight of a loaded model on a random
+activation and compares a device with the CPU; the index records each
+weight's input width and expert count for it. test-lamq-ple checks the
+n-gram hash and the PLE table reader against golden files. llama-lamq-logits
+--dump writes every graph node's output.
+---
+ src/llama-lamq.cpp                |  11 +-
+ src/llama-lamq.h                  |   6 +-
+ tests/CMakeLists.txt              |   6 +
+ tests/test-lamq-ple.cpp           | 134 +++++++++++++
+ tests/test-lamq-sweep.cpp         | 300 ++++++++++++++++++++++++++++++
+ tools/lamq-logits/lamq-logits.cpp |  38 +++-
+ 6 files changed, 490 insertions(+), 5 deletions(-)
+ create mode 100644 tests/test-lamq-ple.cpp
+ create mode 100644 tests/test-lamq-sweep.cpp
+
+diff --git a/src/llama-lamq.cpp b/src/llama-lamq.cpp
+index a84d4fb..9738382 100644
+--- a/src/llama-lamq.cpp
++++ b/src/llama-lamq.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "llama-impl.h"
+ 
++#include <algorithm>
+ #include <cerrno>
+ #include <cinttypes>
+ #include <cmath>
+@@ -714,12 +715,12 @@ void llama_lamq_index::check_files() const {
+ #endif
+ }
+ 
+-void llama_lamq_index::check_shapes() const {
++void llama_lamq_index::check_shapes() {
+     const auto is_float = [](const tensor & t) { return t.type == GGML_TYPE_F32 || t.type == GGML_TYPE_F16 || t.type == GGML_TYPE_BF16; };
+     const auto is_sign  = [](const tensor & t) { return t.type == GGML_TYPE_F32 || t.type == GGML_TYPE_F16 || t.type == GGML_TYPE_I8; };
+     const auto is_pow2  = [](int64_t n) { return n > 0 && (n & (n - 1)) == 0; };
+ 
+-    for (const weight & w : weights) {
++    for (weight & w : weights) {
+         const auto bad = [&](const char * what) {
+             throw std::runtime_error(format("lamq: weight %s: %s", w.name.c_str(), what));
+         };
+@@ -871,13 +872,14 @@ void llama_lamq_index::check_shapes() const {
+ 
+         // dense matrices and experts: every part has rows of the same n weights
+         const bool experts = w.kind == WEIGHT_EXPERTS;
+-        int64_t n = 0, n_expert = 0;
++        int64_t n = 0, n_expert = 0, n_slots = 0;
+         std::map<int32_t, int64_t> group_rows;
+         for (const part & p : w.parts) {
+             const tensor * codes = loaded(p.codes);
+             const int64_t m     = codes->ne[1];
+             const int64_t slots = codes->ne[2];
+             int64_t n_p = 0;
++            n_slots = std::max(n_slots, slots);
+             if (codes->ne[3] != 1 || (!experts && slots != 1)) {
+                 bad("a part's codes have too many dimensions");
+             }
+@@ -1010,6 +1012,9 @@ void llama_lamq_index::check_shapes() const {
+         if (col_perm) {
+             check_perm(col_perm, n, n);
+         }
++
++        w.n_in     = n;
++        w.n_expert = experts ? (n_expert ? n_expert : n_slots) : 0;
+     }
+ }
+ 
+diff --git a/src/llama-lamq.h b/src/llama-lamq.h
+index 66007cf..e2e9dea 100644
+--- a/src/llama-lamq.h
++++ b/src/llama-lamq.h
+@@ -257,6 +257,10 @@ struct llama_lamq_index {
+         int32_t kind = WEIGHT_DENSE;
+         int32_t signs_in = -1, signs_out = -1, row_scale = -1, lora_a = -1, lora_b = -1, row_perm = -1, col_perm = -1;
+         std::vector<part> parts;
++
++        // set by check_shapes for dense matrices and experts: the width of the input, and the number of experts
++        // (0 for a dense matrix)
++        int64_t n_in = 0, n_expert = 0;
+     };
+ 
+     std::string pack_format;
+@@ -299,6 +303,6 @@ struct llama_lamq_index {
+ private:
+     // the files are those the index was made for, and every weight's tensors fit each other: throws otherwise
+     void check_files() const;
+-    void check_shapes() const;
++    void check_shapes();
+     void load_ple(llama_lamq_ple & ple, const weight & src, ggml_tensor * handle, bool no_alloc) const;
+ };
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 5016c3d..9a7f497 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -383,6 +383,12 @@ llama_build(test-lamq-ops.cpp LINK ggml)
+ # LAMQ rotations and the graphs of a packed weight: test-lamq-rot <golden dir> [backend]
+ llama_build(test-lamq-rot.cpp LINK llama)
+ target_include_directories(test-lamq-rot PRIVATE ${PROJECT_SOURCE_DIR}/src)
++# every packed weight of a LAMQ model on a random activation, a device against the CPU: test-lamq-sweep -m index.gguf ...
++llama_build(test-lamq-sweep.cpp LINK llama)
++target_include_directories(test-lamq-sweep PRIVATE ${PROJECT_SOURCE_DIR}/src)
++# Qwen4's PLE n-gram hash and table reader against LAMQ's: test-lamq-ple <golden dir> [index.gguf]
++llama_build(test-lamq-ple.cpp LINK llama)
++target_include_directories(test-lamq-ple PRIVATE ${PROJECT_SOURCE_DIR}/src)
+ llama_build_and_test(test-sleep.cpp LINK ggml)
+ llama_build_and_test(test-backend-sched.cpp LINK ggml)
+ 
+diff --git a/tests/test-lamq-ple.cpp b/tests/test-lamq-ple.cpp
+new file mode 100644
+index 0000000..69605c4
+--- /dev/null
++++ b/tests/test-lamq-ple.cpp
+@@ -0,0 +1,134 @@
++// Qwen4's PLE n-gram table in a LAMQ pack, against golden files from LAMQ's own code (lamq_ref.py ple-golden):
++//
++//   test-lamq-ple <golden dir> [index.gguf]
++//
++// (1) Row ids: llama_lamq_ple_hash with signed arithmetic equals compute_qwen4_ngram_ids_np on every n-gram of
++//     each set in hash.txt. The count of n-grams where unsigned arithmetic gives another row is printed too: a set
++//     whose products reach the sign bit has some.
++// (2) With an index GGUF: the rows in rows.ids.i32, read through the model's PLE reader, equal
++//     PLETableReader.lookup_rows within 1e-5 of the largest value.
++
++#include "lamq-test.h"
++
++#include "llama.h"
++#include "llama-lamq.h"
++#include "llama-model.h"
++
++#include <cinttypes>
++
++template <typename T>
++static std::vector<T> read_raw(const std::string & path, size_t n) {
++    std::vector<T> v(n);
++    FILE * f = fopen(path.c_str(), "rb");
++    if (!f || fread(v.data(), sizeof(T), n, f) != n) {
++        fprintf(stderr, "cannot read %zu values from %s\n", n, path.c_str());
++        exit(1);
++    }
++    fclose(f);
++    return v;
++}
++
++int main(int argc, char ** argv) {
++    if (argc < 2) {
++        fprintf(stderr, "usage: %s <golden dir> [index.gguf]\n", argv[0]);
++        return 1;
++    }
++    const std::string dir = argv[1];
++    int n_fail = 0;
++
++    std::ifstream sets(dir + "/hash.txt");
++    if (!sets) {
++        fprintf(stderr, "cannot open %s/hash.txt\n", dir.c_str());
++        return 1;
++    }
++    std::string name;
++    int64_t     n_gram, per_gram, n;
++    int         n_sets = 0;
++    while (sets >> name >> n_gram >> per_gram >> n) {
++        const int64_t n_heads = (n_gram - 1) * per_gram;
++        std::vector<uint64_t> mult(n_gram);
++        std::vector<uint32_t> sizes(n_heads), offsets(n_heads);
++        for (auto & v : mult)    { sets >> v; }
++        for (auto & v : sizes)   { sets >> v; }
++        for (auto & v : offsets) { sets >> v; }
++        if (!sets) {
++            fprintf(stderr, "hash.txt: set %s is incomplete\n", name.c_str());
++            return 1;
++        }
++        const std::vector<int64_t> ctx = read_raw<int64_t>(dir + "/" + name + ".ctx.i64", n * n_gram);
++        const std::vector<int64_t> ref = read_raw<int64_t>(dir + "/" + name + ".rows.i64", n * n_heads);
++
++        std::vector<int32_t> rows(n_heads), rows_u(n_heads);
++        int64_t n_bad = 0, n_unsigned_differs = 0;
++        for (int64_t i = 0; i < n; ++i) {
++            llama_lamq_ple_hash(ctx.data() + i * n_gram, n_gram, per_gram, mult.data(), sizes.data(), offsets.data(), true,  rows.data());
++            llama_lamq_ple_hash(ctx.data() + i * n_gram, n_gram, per_gram, mult.data(), sizes.data(), offsets.data(), false, rows_u.data());
++            bool bad = false;
++            for (int64_t h = 0; h < n_heads; ++h) {
++                bad = bad || (int64_t) rows[h] != ref[i * n_heads + h];
++            }
++            n_bad              += bad;
++            n_unsigned_differs += rows != rows_u;
++        }
++        printf("%s hash %s: %" PRId64 " n-grams of %" PRId64 " tokens, %" PRId64 " heads: %" PRId64 " mismatches (unsigned arithmetic would differ on %" PRId64 ")\n",
++                n_bad == 0 ? "PASS" : "FAIL", name.c_str(), n, n_gram, n_heads, n_bad, n_unsigned_differs);
++        n_fail += n_bad != 0;
++        n_sets++;
++    }
++    if (n_sets == 0) {
++        printf("FAIL: no hash set\n");
++        n_fail++;
++    }
++
++    if (argc > 2) {
++        llama_backend_init();
++        llama_model_params mparams = llama_model_default_params();
++        ggml_backend_dev_t no_devices[] = { nullptr };
++        mparams.devices      = no_devices;
++        mparams.n_gpu_layers = 0;
++        llama_model * model = llama_model_load_from_file(argv[2], mparams);
++        if (!model || !model->lamq.ple.handle) {
++            fprintf(stderr, "failed to load %s, or it has no PLE table\n", argv[2]);
++            return 1;
++        }
++        const llama_lamq_ple & ple = model->lamq.ple;
++
++        std::ifstream meta(dir + "/rows.txt");
++        int64_t n_rows = 0, dim = 0;
++        meta >> n_rows >> dim;
++        if (!meta || dim != ple.dim) {
++            fprintf(stderr, "rows.txt: %" PRId64 " rows of %" PRId64 ", the table has rows of %" PRId64 "\n", n_rows, dim, ple.dim);
++            return 1;
++        }
++        const std::vector<int32_t> ids = read_raw<int32_t>(dir + "/rows.ids.i32", n_rows);
++        const std::vector<float>   ref = read_raw<float>(dir + "/rows.ref.f32", n_rows * dim);
++        std::vector<float> out(n_rows * dim);
++        ple.lookup(ids.data(), n_rows, out.data());
++
++        double diff = 0.0, ref_max = 0.0;
++        int64_t n_nonzero_rows = 0;
++        for (int64_t i = 0; i < n_rows; ++i) {
++            bool nonzero = false;
++            for (int64_t j = 0; j < dim; ++j) {
++                const size_t k = i * dim + j;
++                diff    = std::max(diff, (double) std::fabs(out[k] - ref[k]));
++                ref_max = std::max(ref_max, (double) std::fabs(ref[k]));
++                nonzero = nonzero || ref[k] != 0.0f;
++                if (!std::isfinite(out[k])) {
++                    diff = INFINITY;
++                }
++            }
++            n_nonzero_rows += nonzero;
++        }
++        const bool ok = ref_max > 0.0 && diff <= 1e-5 * ref_max;
++        printf("%s rows: %" PRId64 " rows of %" PRId64 " (%" PRId64 " not zero), %zu buckets: max |difference| %.3e, max |reference| %.3e, limit 1e-5 of that\n",
++                ok ? "PASS" : "FAIL", n_rows, dim, n_nonzero_rows, ple.buckets.size(), diff, ref_max);
++        n_fail += !ok;
++
++        llama_model_free(model);
++        llama_backend_free();
++    }
++
++    printf("test-lamq-ple: %s\n", n_fail == 0 ? "PASS" : "FAIL");
++    return n_fail == 0 ? 0 : 1;
++}
+diff --git a/tests/test-lamq-sweep.cpp b/tests/test-lamq-sweep.cpp
+new file mode 100644
+index 0000000..a380c63
+--- /dev/null
++++ b/tests/test-lamq-sweep.cpp
+@@ -0,0 +1,300 @@
++// Every packed weight of a loaded LAMQ model, one at a time, on a random activation: the device's result against
++// the CPU's. Unlike a comparison of logits this has no floor from the rest of the model, and it reads the
++// tensors, offsets and formats of the pack itself.
++//
++//   test-lamq-sweep -m index.gguf -o cpu.out --no-gpu             write the results (cpu.out.idx, cpu.out.bin)
++//   test-lamq-sweep -m index.gguf -o vk.out -ngl 99 --ref cpu.out  the same on the device, compared with cpu.out
++//
++// Two runs, so that one model is in memory at a time. With --ref the exit code is 1 if a weight differs by more
++// than --tol (default 1e-4; max |difference| / max |reference| over the weight's output), if a result is not
++// finite or all zero, or if a packed op ran on another backend than the weight's device.
++// A dense matrix goes through llama_lamq_build_mm on 3 columns; experts through llama_lamq_build_mm_id, every
++// expert once, with one activation per id and with one per token. The token embedding and the PLE table are
++// decoded on the host and are not part of this.
++
++#include "lamq-test.h"
++
++#include "llama.h"
++#include "llama-lamq.h"
++#include "llama-model.h"
++
++#include <algorithm>
++#include <cinttypes>
++#include <cmath>
++#include <map>
++
++struct rng {
++    uint64_t s;
++    explicit rng(const std::string & name) : s(0x9E3779B97F4A7C15ull) {
++        for (char c : name) {
++            s = (s ^ (uint8_t) c) * 0x100000001B3ull;
++        }
++        s |= 1;
++    }
++    uint64_t next() {
++        s ^= s << 13;
++        s ^= s >> 7;
++        s ^= s << 17;
++        return s;
++    }
++    float uniform() { // [-1, 1)
++        return (float) ((next() >> 40) / (double) (1 << 23) - 1.0);
++    }
++};
++
++struct result {
++    std::string        name;
++    std::string        what;
++    std::vector<float> y;
++};
++
++int main(int argc, char ** argv) {
++    std::string path_model, path_out, path_ref, filter;
++    int    n_gpu_layers = 0;
++    bool   no_gpu       = false;
++    double tol          = 1e-4;
++
++    for (int i = 1; i < argc; i++) {
++        const std::string arg = argv[i];
++        const auto next = [&]() -> const char * {
++            if (i + 1 >= argc) {
++                fprintf(stderr, "%s needs a value\n", arg.c_str());
++                exit(2);
++            }
++            return argv[++i];
++        };
++        if (arg == "-m") {
++            path_model = next();
++        } else if (arg == "-o") {
++            path_out = next();
++        } else if (arg == "--ref") {
++            path_ref = next();
++        } else if (arg == "--tol") {
++            tol = atof(next());
++        } else if (arg == "--filter") {
++            filter = next();
++        } else if (arg == "-ngl") {
++            n_gpu_layers = atoi(next());
++        } else if (arg == "--no-gpu") {
++            no_gpu = true;
++        } else {
++            fprintf(stderr, "unknown argument %s\n", arg.c_str());
++            return 2;
++        }
++    }
++    if (path_model.empty() || path_out.empty()) {
++        fprintf(stderr, "usage: %s -m index.gguf -o out [--no-gpu | -ngl N] [--ref out of another run] [--tol 1e-4] [--filter part of a name]\n", argv[0]);
++        return 2;
++    }
++
++    llama_backend_init();
++
++    llama_model_params mparams = llama_model_default_params();
++    mparams.n_gpu_layers = no_gpu ? 0 : n_gpu_layers;
++    ggml_backend_dev_t no_devices[] = { nullptr };
++    if (no_gpu) {
++        mparams.devices = no_devices;
++    }
++    llama_model * model = llama_model_load_from_file(path_model.c_str(), mparams);
++    if (!model) {
++        fprintf(stderr, "failed to load %s\n", path_model.c_str());
++        return 1;
++    }
++    if (!model->lamq_index) {
++        fprintf(stderr, "%s is not a LAMQ index\n", path_model.c_str());
++        return 1;
++    }
++    const llama_lamq_index & index = *model->lamq_index;
++
++    // the device of the packed tensors first, then the CPU for what the device does not take
++    std::vector<ggml_backend_t> backends;
++    if (!no_gpu && n_gpu_layers != 0) {
++        for (const auto & d : model->devices) {
++            if (ggml_backend_dev_type(d.dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
++                backends.push_back(init_backend(ggml_backend_dev_name(d.dev)));
++                break;
++            }
++        }
++    }
++    backends.push_back(init_backend("CPU"));
++    ggml_backend_sched_t sched = ggml_backend_sched_new(backends.data(), nullptr, (int) backends.size(), 4096, false, true);
++
++    std::vector<llama_lamq_index::handle> handles = index.handles;
++    std::sort(handles.begin(), handles.end(), [&](const auto & a, const auto & b) {
++        return index.weights[a.weight].name < index.weights[b.weight].name;
++    });
++
++    FILE * f_idx = fopen((path_out + ".idx").c_str(), "w");
++    FILE * f_bin = fopen((path_out + ".bin").c_str(), "wb");
++    FILE * r_idx = path_ref.empty() ? nullptr : fopen((path_ref + ".idx").c_str(), "r");
++    FILE * r_bin = path_ref.empty() ? nullptr : fopen((path_ref + ".bin").c_str(), "rb");
++    if (!f_idx || !f_bin || (!path_ref.empty() && (!r_idx || !r_bin))) {
++        fprintf(stderr, "cannot open the output or the reference files\n");
++        return 1;
++    }
++
++    int n_dense = 0, n_experts = 0, n_host = 0, n_cases = 0, n_fail = 0, n_off_device = 0;
++    double      worst[2] = { 0.0, 0.0 };
++    std::string worst_name[2];
++
++    for (const auto & h : handles) {
++        const llama_lamq_index::weight & iw = index.weights[h.weight];
++        if (!filter.empty() && iw.name.find(filter) == std::string::npos) {
++            continue;
++        }
++        if (iw.kind != llama_lamq_index::WEIGHT_DENSE && iw.kind != llama_lamq_index::WEIGHT_EXPERTS) {
++            n_host++;
++            continue;
++        }
++        const llama_lamq_weight * w = model->lamq.find(h.tensor);
++        if (!w || iw.n_in <= 0) {
++            fprintf(stderr, "FAIL %s: not loaded\n", iw.name.c_str());
++            n_fail++;
++            continue;
++        }
++        const bool experts = iw.kind == llama_lamq_index::WEIGHT_EXPERTS;
++        (experts ? n_experts : n_dense)++;
++
++        const int64_t n     = iw.n_in;
++        const int64_t n_ids = experts ? std::min<int64_t>(iw.n_expert, 4) : 0;
++        const int64_t n_tok = experts ? (iw.n_expert + n_ids - 1) / n_ids : 3;
++
++        ggml_init_params ip = { ggml_tensor_overhead() * 4096 + ggml_graph_overhead_custom(4096, false), nullptr, true };
++        ggml_context * ctx = ggml_init(ip);
++        ggml_cgraph *  gf  = ggml_new_graph_custom(ctx, 4096, false);
++
++        rng r(iw.name);
++        std::vector<std::pair<ggml_tensor *, std::vector<float>>> inputs;
++        const auto input = [&](int64_t d0, int64_t d1, int64_t d2) {
++            ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d0, d1, d2);
++            ggml_set_input(x);
++            std::vector<float> v(d0 * d1 * d2);
++            for (float & f : v) {
++                f = r.uniform();
++            }
++            inputs.emplace_back(x, std::move(v));
++            return x;
++        };
++
++        std::vector<std::pair<std::string, ggml_tensor *>> outputs;
++        ggml_tensor *        ids = nullptr;
++        std::vector<int32_t> ids_data;
++        if (!experts) {
++            outputs.emplace_back("mm", llama_lamq_build_mm(ctx, *w, input(n, n_tok, 1)));
++        } else {
++            // every expert once, in a shuffled order
++            std::vector<int32_t> order(iw.n_expert);
++            for (int64_t e = 0; e < iw.n_expert; ++e) {
++                order[e] = (int32_t) e;
++            }
++            for (int64_t e = iw.n_expert - 1; e > 0; --e) {
++                std::swap(order[e], order[r.next() % (uint64_t) (e + 1)]);
++            }
++            ids_data.resize(n_ids * n_tok);
++            for (size_t i = 0; i < ids_data.size(); ++i) {
++                ids_data[i] = order[i % order.size()];
++            }
++            ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_ids, n_tok);
++            ggml_set_input(ids);
++            outputs.emplace_back("mm_id", llama_lamq_build_mm_id(ctx, *w, input(n, n_ids, n_tok), ids));
++            if (n_ids > 1) {
++                outputs.emplace_back("mm_id_shared", llama_lamq_build_mm_id(ctx, *w, input(n, 1, n_tok), ids));
++            }
++        }
++        for (auto & [_, t] : outputs) {
++            ggml_set_output(t);
++            ggml_build_forward_expand(gf, t);
++        }
++
++        ggml_backend_sched_reset(sched);
++        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched, gf));
++        for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
++            ggml_tensor * node = ggml_graph_node(gf, i);
++            if ((node->op == GGML_OP_LAMQ_MUL_MAT || node->op == GGML_OP_LAMQ_ROT) && ggml_backend_sched_get_tensor_backend(sched, node) != backends[0]) {
++                n_off_device++;
++            }
++        }
++        for (auto & [x, v] : inputs) {
++            ggml_backend_tensor_set(x, v.data(), 0, ggml_nbytes(x));
++        }
++        if (ids) {
++            ggml_backend_tensor_set(ids, ids_data.data(), 0, ggml_nbytes(ids));
++        }
++        GGML_ASSERT(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
++
++        for (auto & [what, t] : outputs) {
++            const std::vector<float> y = get_f32(t);
++            fprintf(f_idx, "%s\t%s\t%zu\n", iw.name.c_str(), what.c_str(), y.size());
++            fwrite(y.data(), sizeof(float), y.size(), f_bin);
++            n_cases++;
++
++            double max_abs = 0.0;
++            bool   finite  = true;
++            for (float v : y) {
++                finite  = finite && std::isfinite(v);
++                max_abs = std::max(max_abs, (double) std::fabs(v));
++            }
++            if (!finite || max_abs == 0.0) {
++                printf("FAIL %s %s: %s\n", iw.name.c_str(), what.c_str(), finite ? "all zero" : "not finite");
++                n_fail++;
++                continue;
++            }
++            if (!r_idx) {
++                continue;
++            }
++            char   r_name[512], r_what[64];
++            size_t r_n = 0;
++            if (fscanf(r_idx, "%511s %63s %zu", r_name, r_what, &r_n) != 3 || iw.name != r_name || what != r_what || r_n != y.size()) {
++                fprintf(stderr, "FAIL %s %s: the reference run has another case here\n", iw.name.c_str(), what.c_str());
++                return 1;
++            }
++            std::vector<float> ref(r_n);
++            if (fread(ref.data(), sizeof(float), r_n, r_bin) != r_n) {
++                fprintf(stderr, "FAIL: the reference file is short\n");
++                return 1;
++            }
++            double diff = 0.0, ref_max = 0.0;
++            for (size_t i = 0; i < r_n; ++i) {
++                diff    = std::max(diff, (double) std::fabs(y[i] - ref[i]));
++                ref_max = std::max(ref_max, (double) std::fabs(ref[i]));
++            }
++            const double rel = ref_max > 0.0 ? diff / ref_max : INFINITY;
++            if (rel > worst[experts]) {
++                worst[experts]      = rel;
++                worst_name[experts] = iw.name + " " + what;
++            }
++            if (!(rel <= tol)) {
++                printf("FAIL %s %s: %.3e against the reference run (limit %.1e)\n", iw.name.c_str(), what.c_str(), rel, tol);
++                n_fail++;
++            }
++        }
++        ggml_free(ctx);
++    }
++
++    fclose(f_idx);
++    fclose(f_bin);
++
++    printf("sweep: %d dense matrices, %d expert weights, %d cases; %d host-decoded weights left out\n", n_dense, n_experts, n_cases, n_host);
++    if (r_idx) {
++        printf("sweep: worst dense %.3e (%s), worst experts %.3e (%s), limit %.1e\n",
++                worst[0], worst_name[0].c_str(), worst[1], worst_name[1].c_str(), tol);
++        printf("sweep: packed ops off the device: %d\n", n_off_device);
++        if (n_off_device > 0) {
++            n_fail++;
++        }
++    }
++    if (n_cases == 0) {
++        printf("FAIL: no packed weight was tested\n");
++        n_fail++;
++    }
++    printf("sweep: %s (%d failed)\n", n_fail == 0 ? "PASS" : "FAIL", n_fail);
++
++    ggml_backend_sched_free(sched);
++    for (ggml_backend_t b : backends) {
++        ggml_backend_free(b);
++    }
++    llama_model_free(model);
++    llama_backend_free();
++
++    return n_fail == 0 ? 0 : 1;
++}
+diff --git a/tools/lamq-logits/lamq-logits.cpp b/tools/lamq-logits/lamq-logits.cpp
+index 700045d..1df7257 100644
+--- a/tools/lamq-logits/lamq-logits.cpp
++++ b/tools/lamq-logits/lamq-logits.cpp
+@@ -8,7 +8,9 @@
+ // decoded one token at a time, each on top of the cache the earlier ones left.
+ 
+ #include "llama.h"
++#include "ggml-backend.h"
+ 
++#include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -34,6 +36,23 @@ static bool write_npy(const std::string & path, const std::vector<float> & data,
+     return fclose(fp) == 0 && ok;
+ }
+ 
++// --dump: every graph node's output, for finding where two backends part
++static FILE * g_dump_idx = nullptr;
++static FILE * g_dump_bin = nullptr;
++
++static bool dump_cb(struct ggml_tensor * t, bool ask, void *) {
++    if (ask) {
++        return true;
++    }
++    const size_t n = ggml_nbytes(t);
++    std::vector<uint8_t> buf(n);
++    ggml_backend_tensor_get(t, buf.data(), 0, n);
++    fprintf(g_dump_idx, "%s\t%s\t%s\t%lld,%lld,%lld,%lld\t%zu\n", t->name[0] ? t->name : "-", ggml_op_name(t->op), ggml_type_name(t->type),
++            (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3], n);
++    fwrite(buf.data(), 1, n, g_dump_bin);
++    return true;
++}
++
+ int main(int argc, char ** argv) {
+     std::string path_model;
+     std::string path_out;
+@@ -43,6 +62,7 @@ int main(int argc, char ** argv) {
+     int n_ctx        = 0;
+     int decode_from  = -1;
+     bool no_gpu      = false;
++    std::string path_dump;
+ 
+     for (int i = 1; i < argc; i++) {
+         const std::string arg = argv[i];
+@@ -78,13 +98,15 @@ int main(int argc, char ** argv) {
+             n_ctx = atoi(next());
+         } else if (arg == "--decode-from") {
+             decode_from = atoi(next());
++        } else if (arg == "--dump") {
++            path_dump = next();
+         } else {
+             fprintf(stderr, "unknown argument %s\n", arg.c_str());
+             return 2;
+         }
+     }
+     if (path_model.empty() || path_out.empty() || tokens.empty()) {
+-        fprintf(stderr, "usage: %s -m model.gguf --tokens 1,2,3 -o logits.npy [-ngl N] [--no-gpu] [-t N] [-c N] [--decode-from K]\n", argv[0]);
++        fprintf(stderr, "usage: %s -m model.gguf --tokens 1,2,3 -o logits.npy [-ngl N] [--no-gpu] [-t N] [-c N] [--decode-from K] [--dump prefix]\n", argv[0]);
+         return 2;
+     }
+ 
+@@ -116,6 +138,15 @@ int main(int argc, char ** argv) {
+     cparams.n_threads       = n_threads;
+     cparams.n_threads_batch = n_threads;
+     cparams.no_perf         = true;
++    if (!path_dump.empty()) {
++        g_dump_idx = fopen((path_dump + ".idx").c_str(), "w");
++        g_dump_bin = fopen((path_dump + ".bin").c_str(), "wb");
++        if (!g_dump_idx || !g_dump_bin) {
++            fprintf(stderr, "cannot write %s.idx / .bin\n", path_dump.c_str());
++            return 1;
++        }
++        cparams.cb_eval = dump_cb;
++    }
+ 
+     llama_context * ctx = llama_init_from_model(model, cparams);
+     if (!ctx) {
+@@ -171,6 +202,11 @@ int main(int argc, char ** argv) {
+             path_out.c_str(), n_tokens, n_vocab, decode_from, n_tokens - decode_from,
+             no_gpu ? "no GPU device" : ("-ngl " + std::to_string(n_gpu_layers)).c_str());
+ 
++    if (g_dump_idx) {
++        fclose(g_dump_idx);
++        fclose(g_dump_bin);
++    }
++
+     llama_free(ctx);
+     llama_model_free(model);
+     llama_backend_free();

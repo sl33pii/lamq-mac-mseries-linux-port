@@ -9,6 +9,16 @@ Usage (with the LAMQ venv's python):
                                           (expert rows in 128-row groups), rg-mixed: with mixed formats per expert
   lamq_ref.py golden <out dir>            golden vectors for test-lamq-ops (gate M1)
   lamq_ref.py golden-m3 <out dir>         golden vectors for test-lamq-rot (gate M3)
+  lamq_ref.py qwen4-fixture <out dir> [rowscale]
+                                          build LAMQ's synthetic Qwen4 packs (<out dir>/qwen4_whole, qwen4_split,
+                                          qwen4_drafter) and the logits of LAMQ's PyTorch runtime on the CPU for the
+                                          whole pack (<out dir>/whole_logits.npy; 45 tokens, indexer budget 16).
+                                          rowscale: with a stage4 row scale on two linears, which the fixture lacks
+  lamq_ref.py ple-golden <pack dir> <out dir>
+                                          golden files for test-lamq-ple (gate M5): n-gram row ids and table rows
+  lamq_ref.py qwen4-perturb <pack dir> <out dir> <file>:<tensor>:<flat index>:<neg|bitK|mulF>
+                                          a copy of the pack with one value changed in place (negated, bit K
+                                          flipped, or multiplied by F); every file keeps its size
 
 Golden layout: <out dir>/manifest.txt, one case per line:
   name kind k g log2K m n slots
@@ -348,9 +358,147 @@ def cmd_inkling_fixture(out, layout="v1"):
     print(f"validate_packed_dir: OK {summary}")
 
 
+QWEN4_TOKENS = [(37 * i + 11) % 227 for i in range(45)]
+QWEN4_ROW_SCALES = ("stage4_row_scale.1.mlp.shared_expert.down_proj", "stage4_row_scale.3.self_attn.q_proj")
+
+
+def cmd_qwen4_fixture(out, variant=None):
+    import importlib.util
+    import shutil
+    import torch
+    from safetensors.torch import load_file, save_file
+
+    torch.set_num_threads(1)
+    sys.path.insert(0, str(LAMQ / "tests"))
+    spec = importlib.util.spec_from_file_location("t_q4", LAMQ / "tests" / "test_qwen4_runtime.py")
+    tq = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tq)
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    whole, split, drafter = tq._make_mini_qwen4_fixture(out)
+
+    if variant == "rowscale":
+        # the pack format has a per-row scale on a linear (stage 4 of LAMQ's pipeline); the fixture has none
+        from safetensors import safe_open
+        for d in (whole, split):
+            path = d / "steering.safetensors"
+            steering = load_file(str(path))
+            rng = np.random.default_rng(54)
+            for name in QWEN4_ROW_SCALES:
+                layer, sub = name.split(".", 2)[1:]
+                with safe_open(str(d / f"layer_{int(layer):02d}_packed.safetensors"), "np") as f:
+                    rows = f.get_slice(f"lin.{sub}.scales").get_shape()[0]
+                steering[name] = torch.from_numpy(rng.uniform(0.5, 1.5, rows).astype(np.float32))
+            save_file(steering, str(path))
+
+    from runtime_cuda.qwen4 import Qwen4CUDAModel
+    m = Qwen4CUDAModel(whole, device="cpu", kv_mode="bf16")
+    m.config.indexer_budget = 16
+    logits = m.forward(torch.tensor([QWEN4_TOKENS])).detach().float().numpy()[0]
+    m.close()
+    np.save(out / "whole_logits.npy", logits)
+    print(f"qwen4 mini fixture{' with row scales' if variant else ''}: {whole} ({sum(p.stat().st_size for p in whole.iterdir()) / 1e6:.1f} MB), "
+          f"reference logits {logits.shape}")
+
+
+def cmd_ple_golden(pack, out):
+    import torch
+    from safetensors.torch import load_file
+    from runtime_cuda.qwen4.codec import PLETableReader, compute_qwen4_ngram_ids_np
+
+    out.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(55)
+    n = 10000
+    config = json.loads((pack / "config.json").read_text())
+    tc = config.get("text_config", config)
+    steering = load_file(str(pack / "steering.safetensors"))
+    pref = [k for k in steering if k.endswith(".ple.ple_embedding.layer_multipliers")][0].rsplit(".", 1)[0]
+    mult = steering[pref + ".layer_multipliers"].numpy().astype(np.int64)
+    sizes = steering[pref + ".ngram_heads_vocab_sizes"].numpy().astype(np.int64)
+    offsets = steering[pref + ".ngram_heads_offsets"].numpy().astype(np.int64)
+    n_gram = len(mult)
+    per_gram = len(sizes) // (n_gram - 1)
+
+    # the released model's shape: 3 tokens, 8 heads per n-gram, a vocabulary of 248,320; random 45-bit multipliers
+    wide_mult = rng.integers(1 << 44, 1 << 45, 3, dtype=np.int64) | 1
+    wide_sizes = rng.integers(100_000, 4_000_000, 16, dtype=np.int64) | 1
+    wide_offsets = np.concatenate([[0], np.cumsum(wide_sizes)[:-1]]).astype(np.int64)
+    # 45 + 18 bits stay below the sign bit, so a third set has 62-bit multipliers: its products wrap
+    wrap_mult = rng.integers(1 << 61, 1 << 62, 3, dtype=np.int64) | 1
+    sets = [("fixture", mult, sizes, offsets, n_gram, per_gram, int(tc.get("vocab_size", 256))),
+            ("wide", wide_mult, wide_sizes, wide_offsets, 3, 8, 248_320),
+            ("wrap", wrap_mult, wide_sizes, wide_offsets, 3, 8, 248_320)]
+    lines = []
+    for name, mu, vs, of, ng, pg, vocab in sets:
+        # ctx[:, 0] is the token, ctx[:, s] the token s places before it; -1 as the EOS id, so that nothing is cut
+        ctx = rng.integers(0, vocab, (n, ng), dtype=np.int64)
+        rows, _ = compute_qwen4_ngram_ids_np(ctx[:, :1], ctx[:, :0:-1], mu, vs, of, eos_token_id=-1, ngram_size=ng, heads_per_ngram=pg)
+        rows = rows[:, 0, :].astype(np.int64)
+        assert rows.shape == (n, (ng - 1) * pg) and rows.min() >= 0 and rows.max() < 2 ** 31
+        ctx.tofile(out / f"{name}.ctx.i64")
+        rows.tofile(out / f"{name}.rows.i64")
+        lines += [f"{name} {ng} {pg} {n}", " ".join(map(str, mu)), " ".join(map(str, vs)), " ".join(map(str, of))]
+        print(f"ple-golden: hash set {name}: {n} n-grams, multipliers {mu.tolist()}")
+    (out / "hash.txt").write_text("\n".join(lines) + "\n")
+
+    luts = {k: v.numpy() for k, v in load_file(str(pack / "luts.safetensors")).items()}
+    reader = PLETableReader(pack, luts, 0.0)
+    ids = rng.integers(0, reader.num_rows, 256, dtype=np.int64)
+    ref = reader.lookup_rows(ids).astype(np.float32).reshape(256, reader.dim)
+    bucket_ids = np.fromfile(pack / "ple_ngram_index.bin", dtype=np.uint8, count=reader.num_rows)
+    reader.close()
+    ids.astype(np.int32).tofile(out / "rows.ids.i32")
+    ref.tofile(out / "rows.ref.f32")
+    (out / "rows.txt").write_text(f"256 {reader.dim}\n")
+    print(f"ple-golden: 256 of {reader.num_rows} rows, rows per bucket {np.bincount(bucket_ids[ids]).tolist()}")
+
+
+def cmd_qwen4_perturb(pack, out, spec):
+    import shutil
+    import struct
+
+    file, tensor, index, op = spec.split(":")
+    if out.exists():
+        shutil.rmtree(out)
+    shutil.copytree(pack, out)
+    path = out / file
+    with open(path, "r+b") as f:
+        n = struct.unpack("<Q", f.read(8))[0]
+        info = json.loads(f.read(n))[tensor]
+        bf16 = info["dtype"] == "BF16"
+        dtype = {"I8": np.int8, "U8": np.uint8, "I32": np.int32, "F16": np.float16, "F32": np.float32, "BF16": np.uint16}[info["dtype"]]
+        pos = 8 + n + info["data_offsets"][0] + int(index) * np.dtype(dtype).itemsize
+        assert pos < 8 + n + info["data_offsets"][1]
+        f.seek(pos)
+        old = np.frombuffer(f.read(np.dtype(dtype).itemsize), dtype=dtype)[0]
+        if op == "neg":
+            new = dtype(-old)
+        elif op.startswith("bit"):
+            new = (np.array([old]).view(f"u{np.dtype(dtype).itemsize}") ^ (1 << int(op[3:]))).view(dtype)[0]
+        elif op.startswith("mul"):
+            if bf16:  # the upper half of a float32
+                value = (np.array([old], dtype=np.uint32) << 16).view(np.float32)[0] * np.float32(op[3:])
+                new = np.uint16(np.array([value], dtype=np.float32).view(np.uint32)[0] >> 16)
+            else:
+                new = dtype(old * float(op[3:]))
+        else:
+            sys.exit(f"unknown change {op}")
+        assert new.tobytes() != old.tobytes(), "the change changes nothing"
+        f.seek(pos)
+        f.write(new.tobytes())
+    print(f"qwen4-perturb: {file} {tensor}[{index}] {old} -> {new}")
+
+
 if __name__ == "__main__":
     cmds = {"golden": cmd_golden, "golden-m3": cmd_golden_m3, "inkling-fixture": cmd_inkling_fixture}
-    if len(sys.argv) == 4 and sys.argv[1] == "inkling-fixture" and sys.argv[3] in ("v1", "rg", "rg-mixed"):
+    if len(sys.argv) in (3, 4) and sys.argv[1] == "qwen4-fixture" and sys.argv[3:] in ([], ["rowscale"]):
+        cmd_qwen4_fixture(Path(sys.argv[2]), *sys.argv[3:])
+    elif len(sys.argv) == 4 and sys.argv[1] == "ple-golden":
+        cmd_ple_golden(Path(sys.argv[2]), Path(sys.argv[3]))
+    elif len(sys.argv) == 5 and sys.argv[1] == "qwen4-perturb":
+        cmd_qwen4_perturb(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
+    elif len(sys.argv) == 4 and sys.argv[1] == "inkling-fixture" and sys.argv[3] in ("v1", "rg", "rg-mixed"):
         cmd_inkling_fixture(Path(sys.argv[2]), sys.argv[3])
     elif len(sys.argv) != 3 or sys.argv[1] not in cmds:
         sys.exit(__doc__)

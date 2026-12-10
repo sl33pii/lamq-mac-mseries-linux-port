@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Stock llama.cpp still works with the port's libraries: run after every change to src/ or ggml/, next to the
 # milestone gates. The test binaries must be as new as the libraries (run a full tools/build.sh 2 first).
-# (1) test-llama-archs for the llama architecture on the CPU: a model made with llama_model_init_from_user,
-#     without a file.
+# (1) test-llama-archs for the llama, inkling2 and qwen4exp architectures on the CPU: models made with
+#     llama_model_init_from_user, without a file. The last two are the stock graphs the port hooks into.
 # (2) test-quantize-target: the same call, through the quantizer.
 # (3) test-kv-cache.
 # (4) With STOCK_SMOKE_MODEL=<gguf> (default: the Gemma Q4_K_M file, if it is there): 48 greedy tokens on
@@ -20,8 +20,12 @@ check() { if [ "$1" -eq 0 ]; then echo "PASS: $2"; else echo "FAIL: $2"; fail=1;
 stale="$(find "$PORT/llama.cpp/src" "$PORT/llama.cpp/ggml/src" "$PORT/llama.cpp/ggml/include" "$PORT/llama.cpp/include" -type f -newer "$BIN/test-llama-archs" 2>/dev/null | head -3)"
 [ -z "$stale" ]; check $? "test binaries are newer than the sources${stale:+ (newer: $(echo $stale))}"
 
-run "$BIN/test-llama-archs" -a '^llama$' -b CPU > "$TMP/archs.log" 2>&1
-check $? "test-llama-archs -a '^llama\$' -b CPU ($(tail -1 "$TMP/archs.log" | cut -c1-80))"
+ARCHS='^(llama|inkling2|qwen4exp)$'
+run "$BIN/test-llama-archs" -a "$ARCHS" -b CPU > "$TMP/archs.log" 2>&1
+check $? "test-llama-archs -a '$ARCHS' -b CPU ($(tail -1 "$TMP/archs.log" | cut -c1-80))"
+for a in llama inkling2 qwen4exp; do
+    grep -aq "$a" "$TMP/archs.log"; check $? "test-llama-archs ran $a"
+done
 run "$BIN/test-quantize-target" > "$TMP/quant.log" 2>&1
 check $? "test-quantize-target ($(tail -1 "$TMP/quant.log" | cut -c1-80))"
 run "$BIN/test-kv-cache" > "$TMP/kv.log" 2>&1
