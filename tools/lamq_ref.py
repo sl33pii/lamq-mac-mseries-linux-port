@@ -34,6 +34,11 @@ FORMATS = {
 SHAPES = [(64, 256), (384, 2304), (512, 2048)]
 SLOTS = 6
 IDS = [3, 0, -1, 5, 1, 1, 2, 4]  # 8 ids, one of them -1
+# the same for 3 tokens: with one x per token, each row of ids reads another x
+IDS3 = [[3, 0, -1, 5, 1, 1, 2, 4], [5, 5, 2, -1, 0, 3, -1, 1], [0, 4, 4, 2, 1, 5, 3, 0]]
+# beside the gate matrix: lm5 rows that do not fill their last 32-bit word, in a matrix whose row count
+# is not a multiple of 4 (the Vulkan shader takes 4 rows at a time)
+EXTRA_SHAPES = {"lm5": [(50, 272)]}
 
 
 def random_codes(rng, fmt, lead, n):
@@ -85,7 +90,7 @@ def cmd_golden(out):
     lines = []
     seed = 20261210
     for fmt, (kind, k, g, log2K) in FORMATS.items():
-        for m, n in SHAPES:
+        for m, n in SHAPES + EXTRA_SHAPES.get(fmt, []):
             seed += 1
             rng = np.random.default_rng(seed)
             name = f"{fmt}_{m}x{n}"
@@ -118,6 +123,19 @@ def cmd_golden(out):
                     yk[0, i] = W[e] @ xk[0, i].astype(np.float64)
             for what, a in (("id_codes", codes), ("id_scales", scales), ("ids", ids), ("id_x", x), ("id_y", y),
                             ("id_xk", xk), ("id_yk", yk)):
+                save(out / f"{name}.{what}.npy", a)
+            # the same slots with T = 3
+            ids3 = np.array(IDS3, dtype=np.int32)  # [T = 3, 8]
+            x = rng.standard_normal((3, n)).astype(np.float32)
+            xk = rng.standard_normal((3, len(IDS), n)).astype(np.float32)
+            y = np.zeros((3, len(IDS), m))
+            yk = np.zeros((3, len(IDS), m))
+            for t in range(3):
+                for i, e in enumerate(IDS3[t]):
+                    if e >= 0:
+                        y[t, i] = W[e] @ x[t].astype(np.float64)
+                        yk[t, i] = W[e] @ xk[t, i].astype(np.float64)
+            for what, a in (("ids3", ids3), ("id3_x", x), ("id3_y", y), ("id3_xk", xk), ("id3_yk", yk)):
                 save(out / f"{name}.{what}.npy", a)
             lines.append(f"{name} {kind} {k} {g} {log2K} {m} {n} {SLOTS}")
     (out / "manifest.txt").write_text("\n".join(lines) + "\n")

@@ -78,7 +78,7 @@ Gates, disk and RAM use for each milestone are in PLAN.md. Effort is in working 
 | P | Port plan (PLAN.md) | — | PASS | — | — | Planner done 2026-12-10 |
 | 0 | Workspace, baseline, references | 0.5 | PASS | `lamq-vulkan` @ 0bc838c (no llama.cpp change); files in `port/tools`, `port/tests` | PASS (2026-12-10, round 1): gate re-run passes, both gate deviations accepted | Reviewed together with M1. Gate log `logs/m0_gate.log` |
 | 1 | Packed mat-vec, CPU | 1.5 | PASS-with-notes | `lamq-vulkan` d2342bb | PASS-with-notes (2026-12-10, round 1): gate re-run reproduces every number; no blocking issue; notes in "Review M0+M1" | Gate log `logs/m1_gate.log` |
-| 2 | Packed mat-vec, Vulkan | 2 | TODO | | | |
+| 2 | Packed mat-vec, Vulkan | 2 | REVIEW | `lamq-vulkan` ad7fe8d; port dir `main` (commit "M2: ...", see `git log`) | | Gate log `logs/m2_gate.log`; M1 re-run `logs/m2_gate_m1_rerun.log` |
 | 3 | Rotations, adapters, graph hooks | 1.5 | TODO | | | |
 | 4 | Inkling synthetic pack end to end | 3 | TODO | | | |
 | 5 | Qwen4 synthetic whole pack | 4 | TODO | | | Likely to overrun; tests the stock qwen4exp ops on Vulkan |
@@ -114,6 +114,36 @@ Gates, disk and RAM use for each milestone are in PLAN.md. Effort is in working 
 - Golden vectors are 143 MB; `gate_m1.sh` regenerates them (7 s) and deletes them afterwards.
 - NumPy returned the lm5 reference matrix in Fortran order once; `lamq_ref.py` now saves everything C-contiguous, and `test-lamq-ops` asserts `fortran_order: False`.
 
+**M2**
+- **Result:** gate passes. 31 cases on `Vulkan0`, worst relative error against the CPU op 3.76e-07 (tolerance 1e-4), every op taken by the Vulkan backend. rtr2 at m = 24,576, n = 2,304, T = 1: 58.3 G weights/s for a single op (gate: 30; the planner's probe: 48).
+- **One shader file, not two.** `lamq_mul_mat_vec.comp` covers rtr, ht and lm as three compile-time variants (`LAMQ_KIND`), each for f16 or f32 tables and scales: 12 SPIR-V variants. The plan named a second file for lm. All four lm widths turned out to be one little-endian k-bit stream (index j at bit j·k), so lm differs from rtr only in the bit offset and the mask.
+- **Layout.** One workgroup is one full subgroup (32 here, a spec constant). It computes 4 rows of one result column; each invocation takes every 32nd chunk of 16 columns, and `subgroupAdd` reduces. Dispatch is (m/4, result columns, 1). The probe's 8 subgroups per workgroup with a striding loop was not needed.
+- **Tokens and ids.** Every result column (token, or id × token) is its own workgroup row and decodes the weights again. That is fine for decode; T > 1 without ids repeats the decode per token, which M9 can remove (or use `LAMQ_DEQUANT` for prefill, as planned).
+- **Limits of the Vulkan path (`ggml_vk_lamq_mul_mat_supported`).** n must be a multiple of 16 and a row a whole number of 32-bit words; for ht, g must divide 16. Every published width passes. Anything else stays on the CPU op. It also needs `subgroupAdd` and full subgroups; without them no pipeline is created and the op stays on the CPU.
+- **Byte codes** (lm4, lm6, lm8, `GGML_TYPE_I8`) are bound as 32-bit words, like the word codes. The tensor offset inside its buffer must be a multiple of 4 (asserted).
+- **`GGML_OP_LAMQ_DEQUANT` is still CPU-only.** M2 does not need it; the Vulkan gate compares mat-vecs only.
+- **Test changes** (`tests/test-lamq-ops.cpp`): the CPU backend always runs and is checked against the reference as in M1; a second backend must support every mat-vec itself and is compared with the CPU result at 1e-4. NaN or Inf in any output now fails the case (review note 1). New id case with T = 3 and different ids per token, for a shared x and for one x per id, on CPU and Vulkan (review note 2). `--bench <backend>` times random matrices.
+- **Padding** (review note 4): new case `lm5_50x272`, whose rows do not fill their last word and whose row count is not a multiple of 4 (the shader's row block). The lm6 path with n not a multiple of 4 cannot be reached: `ggml_lamq_check` requires n·k to be a multiple of 8, and LAMQ's own decoders do `n // 4`. The guard for it in the CPU decoder is dead code.
+- **Gate counts.** Both gates now expect 31 cases (30 from the plan plus the lm5 one). The added case shifts the random seeds of the lm6 and lm8 cases, so their M1 error figures differ from `logs/m1_gate.log` in the last digits.
+- **Throughput, single op / 16 ops in one graph, G weights/s** (`--bench`, best of 11 runs, timed around `graph_compute` + `synchronize`):
+
+  | Format | m = 24,576, n = 2,304, T = 1 | m = 1,024, n = 2,048, T = 1 | m = 4,096, n = 2,048, T = 5 |
+  |---|---|---|---|
+  | rtr1 | 60 / 67 | 14 / 48 | 58 / 69 |
+  | rtr2 | 58 / 65 | 15 / 46 | 56 / 67 |
+  | rtr3 | 57 / 64 | 14 / 47 | 58 / 65 |
+  | rtr4 | 57 / 64 | 16 / 45 | 56 / 63 |
+  | ht2 | 136 / 181 | 20 / 105 | 139 / 196 |
+  | ht3 | 44 / 48 | 13 / 39 | 46 / 53 |
+  | lm4 | 93 / 112 | 19 / 74 | 91 / 116 |
+  | lm5 | 82 / 95 | 18 / 65 | 81 / 97 |
+  | lm6 | 77 / 89 | 18 / 60 | 75 / 92 |
+  | lm8 | 64 / 72 | 16 / 55 | 63 / 74 |
+
+  A single small op (one Qwen4 expert side, 2 M weights) is bound by about 0.1 ms of submit-and-wait overhead, hence 13–20 G weights/s alone and 39–105 when 16 share a submission. Real graphs batch many ops per submission.
+- **Build.** `tools/build.sh <jobs> [targets]` runs the build under `CPUQuota` = jobs × 100% and `MemoryMax=5G`, logs the hottest Tp0* sensor to `logs/temps.log` every 10 s and throttles to one core above 95 °C. The M2 build (all shaders regenerated, `ggml-vulkan.cpp`, `-j 3`) peaked at 82.8 °C. The gates peaked near 63 °C.
+- **Not tested:** tensors at a non-zero offset inside a descriptor (the `*_offset` push constants are always 0 in the test); a device with a subgroup size other than 32.
+
 **Review M0+M1** (reviewer, 2026-12-10, round 1). Verdict: **M0 PASS, M1 PASS-with-notes.**
 
 Blocking issues: none.
@@ -142,6 +172,8 @@ Smaller remarks: the CPU op decodes through a per-element F16/F32 branch and is 
 
 ## Log (newest first)
 
+- 2026-12-10: Executor finished M2, gate passes (`logs/m2_gate.log`): 31/31 cases on Vulkan0 within 3.76e-07 of the CPU op (tolerance 1e-4), no CPU fallback, rtr2 24,576 × 2,304 at 58.3 G weights/s (gate 30). `gate_m1.sh` re-run passes, 31/31, worst 3.56e-07. llama.cpp `lamq-vulkan` at ad7fe8d. Review notes 1, 2 and 4 from M0+M1 folded in. /home has 62 GB free; peak 82.8 °C during the build.
+
 - 2026-12-10: Reviewer finished M0+M1, round 1: **M0 PASS, M1 PASS-with-notes**, no blocking issues. Both gates re-run with the existing binaries and pass with the executor's numbers (M1: 30/30, 0 dequant mismatches, worst relative error 3.45e-07); a negative test confirmed the test catches perturbed references. Hard rules hold; 62 GB free; peak 61 °C. Five non-blocking notes under "Review M0+M1". Next: executor on M2.
 
 - 2026-12-10: Executor finished M0 and M1, both gates pass (`logs/m0_gate.log`, `logs/m1_gate.log`). M1: 30 cases (10 formats × 3 shapes), 0 dequant mismatches, worst mat-vec relative error 3.45e-07 against a 1e-5 tolerance. Branch `lamq-vulkan` at d2342bb. /home has 62 GB free.
@@ -154,8 +186,6 @@ Smaller remarks: the CPU op decodes through a per-element F16/F32 branch and is 
 
 ## Next step
 
-Launch the executor on **M2** (packed mat-vec on Vulkan: shaders for the same op, gate `tests/gate_m2.sh`), on branch `lamq-vulkan` from d2342bb in `~/src/lamq-mac-mseries-linux-port/llama.cpp`. Full builds at `-j 2` / `CPUQuota=200%` (this overrides PLAN.md §6). Cheap items from "Review M0+M1" to take along: make `test-lamq-ops` fail on non-finite output (note 1) and add an id case with T ≥ 2 (note 2). Then run the reviewer on M2. M2 is the first working kernel, so tell the user when it passes.
+**Reviewer checks M2** (packed mat-vec on Vulkan): llama.cpp `lamq-vulkan` d2342bb..ad7fe8d, and the port dir's M2 commit. Cheap re-runs: `tests/gate_m2.sh` (about a minute, GPU) and `tests/gate_m1.sh`. M2 is the first working kernel, so tell the user when it passes. Then the executor takes M3 (rotations, adapters, graph hooks).
 
-Open for the orchestrator or the user: whether to `git init` this directory (review note 5).
-
-Before M7 (18.56 GB download), check `df -h /home`. Free space is 62 GB now, which leaves about 43 GB afterwards, above the 25 GB floor. The earlier delete candidates (`f16.gguf`, the `google/gemma-4-E2B-it` HF cache) are already gone.
+Before M7 (18.56 GB download), check `df -h /home`. Free space is 62 GB now, which leaves about 43 GB afterwards, above the 25 GB floor.
