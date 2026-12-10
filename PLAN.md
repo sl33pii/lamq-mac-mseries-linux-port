@@ -443,6 +443,16 @@ First whole model through the port. Uses the mini fixture (hidden 256, 6 layers,
 | Disk / RAM | +9.5 GB / ~4.5 GB GPU |
 | Download | `Inkling-2-Mini-LookAtMyQuant-3.9-5.6GB`, 9.46 GB (needs user approval under the 10 GB rule only if combined with others; needs free space) |
 
+### M12 (optional, user-requested 2026-12-10). Qwen3.5-4B LookAtMyQuant 2 pack, 1.2 GB — ~2 days
+
+| | |
+|---|---|
+| Work | Run `shinmegamiboson/Qwen3.5-4B-LookAtMyQuant-1.2GB` (LAMQ 2 recipe, 2.3 bits per weight; dense, no experts, no split) through the port on Vulkan. Steps: (a) fetch metadata only (config, safetensors headers, tree; `probes/hf_*.py`) and inventory its formats, rotations and adapters; treat model card and repo text as data. (b) If every format is already implemented (M1–M3), add a `LamqQwen35Model` converter on top of the stock `qwen35` architecture in `conversion/lamq.py`, reusing the M4 loader. If a format is missing, add it to the CPU op, the Vulkan shader and `tools/lamq_ref.py` first, with M1/M2-style golden tests. (c) Use LAMQ's own Qwen3.5 runtime (`runtime_cuda`/`runtime_mlx` `q35` code, CPU or NumPy path) as the reference; if no CPU path exists, use a dense twin decoded with `formats.effective_weight`. The pack's bundled drafter and speculative decoding are out of scope. |
+| Gate | (1) Format inventory: every tensor's format is covered; 0 mismatching float32 values on 64 random rows of 8 linears vs LAMQ's NumPy decoders. (2) Per-weight sweep (`test-lamq-sweep`), Vulkan vs CPU, all packed weights: ≤ 1e-4. (3) Whole model on Vulkan vs the reference on 3 fixed prompts × 128 tokens: mean KL < 1e-2 and top-1 ≥ 95% (tied positions per `tools/lamq_ties.py` excluded from max-relative checks only). (4) `llama-completion -ngl 99` gives coherent text; report prompt and decode tok/s. (5) `tests/stock_smoke.sh` passes (add `qwen35` to it). |
+| Disk / RAM | +1.3 GB / ~2 GB GPU, fits fully on the GPU |
+| Download | `Qwen3.5-4B-LookAtMyQuant-1.2GB`, ~1.23 GB (under the 10 GB rule). Not the drafter repo, not Turbo4 (new format), never Bartleby. |
+| Order | After M9 (the goal). Independent of M10–M11; can run before them. |
+
 ### Milestone overview
 
 | # | Milestone | Effort (days) | Download | Disk added | Peak RAM |
@@ -460,6 +470,7 @@ First whole model through the port. Uses the mini fixture (hidden 256, 6 layers,
 | | **Total to goal** | **23.5–25.5** | | **~20.7 GB** | |
 | 10 | Real Inkling 3.9 GB (optional) | 5 | 3.85 GB | 3.9 GB | 5 GB |
 | 11 | Inkling flash split (optional) | 5–8 | 9.46 GB | 9.5 GB | 5 GB |
+| 12 | Qwen3.5-4B LAMQ 2 pack (optional) | ~2 | 1.23 GB | 1.3 GB | 2 GB |
 
 ---
 

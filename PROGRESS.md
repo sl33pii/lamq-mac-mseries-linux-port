@@ -93,6 +93,7 @@ Gates, disk and RAM use for each milestone are in PLAN.md. Effort is in working 
 | 9 | Speed, flash behaviour, quality (goal) | 3–5 | TODO | | | Pause and tell the user |
 | 10 | Real Inkling 3.9 GB (optional) | 5 | TODO | | | |
 | 11 | Inkling flash split (optional) | 5–8 | TODO | | | |
+| 12 | Qwen3.5-4B LAMQ 2 pack, 1.2 GB (optional, user-requested) | ~2 | TODO | | | After M9; see PLAN.md §M12 |
 
 **Defaults taken from PLAN.md §8, unless the user changes them:**
 - Inkling runs only as a synthetic model before Qwen4; real Inkling packs wait for M10–M11.
@@ -399,6 +400,8 @@ Non-blocking notes:
 5. **Smaller remarks.** The stock unsigned hash went through the same refactor and is unchanged in effect (`src/llama-lamq.cpp:283`; `test-llama-archs` for `qwen4exp` passes). The LAMQ PLE path reads its rows in `set_input` with one `pread` per row plus a scan of up to 4,095 bucket bytes: about 16 rows per token and PLE layer in the real model, fine for decoding, worth timing on a long prompt in M9. The gate takes 13 seconds.
 
 ## Log (newest first)
+
+- 2026-12-10: User asked for an optional milestone M12: Qwen3.5-4B LookAtMyQuant 2 pack (1.2 GB) on the GPU, after M9. Added to PLAN.md and the table.
 
 - 2026-12-10: Reviewer finished M5, round 1: **PASS-with-notes**, no blocking issue. `tests/gate_m5.sh` re-run: 89 checks, the log equals the executor's byte for byte. Deviation (e) accepted: node dumps of both backends show that every node before the indexer's top-k agrees within the ordinary floor (2.8e-03 per node), the expert routing is the same, and at position 44 the two selections differ in one pool that scores exactly 0.0 on both backends; after it only position 44 differs. The sweep was read in full and its off-device check shown to be live (`-ngl 2` gives 288 packed ops off the device and a failure). The loader was checked against the real pack's metadata: 64-bit offsets throughout, nothing that breaks. Notes in "Review M5"; the main one is that the sweep does not reach the expert store yet. Peak 66.2 °C, 62 GB free. Next: M6.
 
