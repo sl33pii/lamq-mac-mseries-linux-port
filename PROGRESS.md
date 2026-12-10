@@ -33,6 +33,11 @@ Run **Qwen4-35B-A3B** (LookAtMyQuant packed models, HF user `shinmegamiboson`) o
   - **At most 2 review rounds per milestone.** If it still disagrees after round 2, write the disagreement here and let the orchestrating session or the user decide.
   - Write the verdict here: PASS, PASS-with-notes or BLOCK, with one line per blocking issue.
 - **Orchestrator:** the main session. It launches the executor, then the reviewer, sends blocking findings back to the executor, and keeps this file current.
+- **Keep agent contexts small (the user asked for this, to save tokens):** this file is the hand-off, not an agent's transcript.
+  - Start a **fresh** executor for each milestone and a **fresh** agent for each fix round, briefed with this file plus the review findings. Don't resume a long-running agent.
+  - The reviewer's round 2 may resume round 1's reviewer only if round 1 was short; otherwise start fresh too.
+  - If an executor's milestone runs long, the orchestrator asks it to checkpoint: a "work in progress" subsection here, plus WIP commits. It then hands the rest to a fresh executor.
+  - Agents should read files in parts with grep and line ranges, not whole large files, and keep build and test output short (`| tail`, logs to `logs/`).
 
 ## How to resume in a new session
 
