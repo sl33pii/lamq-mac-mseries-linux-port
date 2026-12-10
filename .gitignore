@@ -6,3 +6,4 @@ probes/out/
 probes/vk_trellis/probe
 *.spv
 __pycache__/
+models/
