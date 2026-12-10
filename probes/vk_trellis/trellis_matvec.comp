@@ -1,0 +1,84 @@
+#version 450
+// Throwaway probe: LAMQ scalar row-trellis ("rtr<k>", L=12) mat-vec on Vulkan.
+// state(j) = 12 bits of the row's little-endian uint32 stream at bit (n-1-j)*k, zero-extended past the row end;
+// w[row][j] = lut[state] * scale[row].  Same definition as runtime_cuda/qwen4/codec.py decode_trellis_np.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : enable
+
+#ifndef RPS
+#define RPS 4          // rows per subgroup
+#endif
+#define SG 8           // subgroups per workgroup (subgroupSize is 32 on this driver)
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform P { uint m; uint n; uint wpr; uint k; uint nwg; } p;
+layout(binding = 0, std430) readonly  buffer Codes  { uint  codes[]; };
+layout(binding = 1, std430) readonly  buffer X      { float x[]; };
+layout(binding = 2, std430) readonly  buffer Lut    { float lut[]; };
+layout(binding = 3, std430) readonly  buffer Scales { float scales[]; };
+layout(binding = 4, std430) writeonly buffer Y      { float y[]; };
+layout(binding = 5, std430) readonly  buffer Dense  { float16_t dense[]; };
+
+#if MODE == 1
+shared float lut_s[4096];          // 16 KiB of the 32 KiB maxComputeSharedMemorySize
+#define LUT(i) lut_s[i]
+#else
+#define LUT(i) lut[i]
+#endif
+
+uint state_at(uint row_base, uint bp) {
+    const uint wi = bp >> 5, off = bp & 31u;
+    const uint lo = codes[row_base + wi];
+    const uint hi = (wi + 1u < p.wpr) ? codes[row_base + wi + 1u] : 0u;
+    const uint v = (off == 0u) ? lo : ((lo >> off) | (hi << (32u - off)));
+    return v & 4095u;
+}
+
+void main() {
+    const uint sgid = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+#if MODE == 1
+    for (uint i = gl_LocalInvocationIndex; i < 4096u; i += 256u) lut_s[i] = lut[i];
+    barrier();
+#endif
+    const uint chunks = p.n / 16u;
+    const uint blocks = (p.m + RPS - 1u) / RPS;          // one block = RPS rows, handled by one subgroup
+    for (uint rb = gl_WorkGroupID.x; rb * SG < blocks; rb += p.nwg) {
+        const uint blk = rb * SG + sgid;
+        if (blk >= blocks) continue;
+        const uint r0 = blk * RPS;
+        float acc[RPS];
+        [[unroll]] for (uint r = 0; r < RPS; r++) acc[r] = 0.0;
+        for (uint c = lane; c < chunks; c += 32u) {
+            float xr[16];
+            [[unroll]] for (uint t = 0; t < 16u; t++) xr[t] = x[c * 16u + t];
+            [[unroll]] for (uint r = 0; r < RPS; r++) {
+                const uint row = min(r0 + r, p.m - 1u);
+                float a = 0.0;
+#if MODE == 2
+                const uint base = row * p.n + c * 16u;
+                [[unroll]] for (uint t = 0; t < 16u; t++) a += float(dense[base + t]) * xr[t];
+#else
+                const uint row_base = row * p.wpr;
+                [[unroll]] for (uint t = 0; t < 16u; t++) {
+                    const uint j = c * 16u + t;
+                    a += LUT(state_at(row_base, (p.n - 1u - j) * p.k)) * xr[t];
+                }
+#endif
+                acc[r] += a;
+            }
+        }
+        [[unroll]] for (uint r = 0; r < RPS; r++) {
+            const float s = subgroupAdd(acc[r]);
+            if (lane == 0u && r0 + r < p.m) {
+#if MODE == 2
+                y[r0 + r] = s;
+#else
+                y[r0 + r] = s * scales[r0 + r];
+#endif
+            }
+        }
+    }
+}
