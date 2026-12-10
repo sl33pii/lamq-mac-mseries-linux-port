@@ -1,0 +1,679 @@
+From 958f7164e9c08921acf3c0a4f2705643b621673d Mon Sep 17 00:00:00 2001
+From: sl33pii <45739759+sl33pii@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 03:21:38 -0300
+Subject: [PATCH 9/9] lamq: real-pack checks (test-lamq-rows, embedding rows),
+ lookup guard, batches without outputs
+
+- tests/test-lamq-rows: rows of a pack through the CPU dequant op from the index alone, and a range check
+- tests/test-lamq-ple: embedding rows through the model's reader; optional GPU layers
+- the context compares the store's lookups with the graph's after each compute and aborts if they differ
+- a part with cold experts and a bfloat16 tensor is a load error
+- a batch that gives the last layer no outputs no longer aborts at graph build (row count of an empty
+  result, shared-input test without tokens); the store ignores a lookup without ids
+- float16 row scales are loaded as float32 (ggml_mul on the CPU takes float32 factors)
+---
+ src/llama-context.cpp    |  13 ++
+ src/llama-lamq-store.cpp |  18 +-
+ src/llama-lamq-store.h   |   4 +
+ src/llama-lamq.cpp       |  40 +++-
+ tests/CMakeLists.txt     |   3 +
+ tests/test-lamq-ple.cpp  |  48 ++++-
+ tests/test-lamq-rows.cpp | 382 +++++++++++++++++++++++++++++++++++++++
+ 7 files changed, 500 insertions(+), 8 deletions(-)
+ create mode 100644 tests/test-lamq-rows.cpp
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index ce2e117..72987c9 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1899,6 +1899,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+     }
+ 
++    const uint64_t lamq_lookups_before = model.lamq.store ? model.lamq.store->get_stats().lookups : 0;
++
+     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+     if (status != GGML_STATUS_SUCCESS) {
+         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+@@ -1906,6 +1908,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         return nullptr;
+     }
+ 
++    if (model.lamq.store) {
++        // every lookup of the graph has to have reached the expert store: one that did not (a node on a backend
++        // that reads the host tensor without the copy callback) leaves its cold experts as they were, or zero
++        static const bool guard_test = getenv("LLAMA_LAMQ_GUARD_TEST") != nullptr; // tests: expect one more
++        const uint64_t made = model.lamq.store->count_lookups(res->get_gf()) + (guard_test ? 1 : 0);
++        const uint64_t done = model.lamq.store->get_stats().lookups - lamq_lookups_before;
++        if (made != done) {
++            GGML_ABORT("lamq store: the graph has %" PRIu64 " expert lookups, %" PRIu64 " reached the store", made, done);
++        }
++    }
++
+     ret = GGML_STATUS_SUCCESS;
+ 
+     return res;
+diff --git a/src/llama-lamq-store.cpp b/src/llama-lamq-store.cpp
+index d3dbaaf..d6cf394 100644
+--- a/src/llama-lamq-store.cpp
++++ b/src/llama-lamq-store.cpp
+@@ -158,6 +158,9 @@ struct llama_lamq_store::impl {
+     // make the experts sel[0..n) resident in every slab of the layer
+     void lookup(layer_state & l, const int32_t * sel, size_t n) {
+         std::lock_guard<std::mutex> lock(mutex);
++        if (n == 0) {
++            return; // a batch without outputs selects nothing in the last layer
++        }
+ 
+         uniq.assign(sel, sel + n);
+         std::sort(uniq.begin(), uniq.end());
+@@ -340,6 +343,19 @@ static void lamq_store_custom(ggml_tensor * dst, const ggml_tensor * a, int ith,
+     memcpy(dst->data, a->data, ggml_nbytes(a));
+ }
+ 
++#define LAMQ_STORE_LOOKUP_NAME "lamq_store_lookup-"
++
++uint64_t llama_lamq_store::count_lookups(const ggml_cgraph * graph) const {
++    uint64_t n = 0;
++    const int n_nodes = ggml_graph_n_nodes(const_cast<ggml_cgraph *>(graph));
++    for (int i = 0; i < n_nodes; ++i) {
++        const ggml_tensor * node = ggml_graph_node(const_cast<ggml_cgraph *>(graph), i);
++        // a lookup without ids (the last layer of a batch without outputs) is not counted, here or by the store
++        n += ggml_nelements(node) > 0 && strncmp(node->name, LAMQ_STORE_LOOKUP_NAME, strlen(LAMQ_STORE_LOOKUP_NAME)) == 0;
++    }
++    return n;
++}
++
+ ggml_tensor * llama_lamq_store::build_lookup(ggml_context * ctx, llama_lamq_lookups & lookups, int32_t layer, ggml_tensor * ids) {
+     GGML_ASSERT(pimpl->finished && layer >= 0 && layer < (int32_t) pimpl->layers.size());
+     const auto key = std::make_pair((const ggml_tensor *) ids, layer);
+@@ -376,7 +392,7 @@ ggml_tensor * llama_lamq_store::build_lookup(ggml_context * ctx, llama_lamq_look
+         ggml_backend_sched_set_tensor_backend(lookups.sched, res, backend);
+         res = ggml_reshape_1d(ctx, res, ggml_nelements(flat));
+     }
+-    ggml_format_name(res, "lamq_store_lookup-%d", layer);
++    ggml_format_name(res, LAMQ_STORE_LOOKUP_NAME "%d", layer);
+     lookups.made.emplace_back(key, res);
+     return res;
+ }
+diff --git a/src/llama-lamq-store.h b/src/llama-lamq-store.h
+index d8969eb..02b475c 100644
+--- a/src/llama-lamq-store.h
++++ b/src/llama-lamq-store.h
+@@ -92,6 +92,10 @@ public:
+     // the most distinct experts one lookup may select (INT64_MAX: any number)
+     int64_t max_experts() const;
+ 
++    // the lookups of this store among the nodes of a graph; each has to reach the store once per compute
++    // (lookups of get_stats()), or its cold experts read as zeros
++    uint64_t count_lookups(const ggml_cgraph * graph) const;
++
+     stats  get_stats() const;
+     // one line: "lamq store: lookups = ..."
+     std::string stats_line() const;
+diff --git a/src/llama-lamq.cpp b/src/llama-lamq.cpp
+index fc26f4e..b6a409a 100644
+--- a/src/llama-lamq.cpp
++++ b/src/llama-lamq.cpp
+@@ -85,7 +85,9 @@ ggml_tensor * llama_lamq_build_mm(
+         res = lamq_get_rows0(ctx, ggml_reshape_2d(ctx, res, res->ne[0], n_cols), w.row_perm);
+     }
+ 
+-    return ggml_reshape_4d(ctx, res, ggml_nelements(res) / n_cols, cur->ne[1], cur->ne[2], cur->ne[3]);
++    // res is [rows, n_cols]; a batch without outputs gives the last layer no columns at all
++    const int64_t n_rows = n_cols > 0 ? ggml_nelements(res) / n_cols : res->ne[0];
++    return ggml_reshape_4d(ctx, res, n_rows, cur->ne[1], cur->ne[2], cur->ne[3]);
+ }
+ 
+ ggml_tensor * llama_lamq_build_mm_id(
+@@ -103,7 +105,9 @@ ggml_tensor * llama_lamq_build_mm_id(
+     const int64_t n_tokens = ids->ne[1];
+ 
+     // one activation per id, or one per token that all its ids read (the gate and up side of build_moe_ffn)
+-    const bool shared = ggml_nelements(cur) == n * n_tokens && n_ids != 1;
++    // (without tokens, a batch that gives the last layer no outputs, the count of elements does not tell them apart)
++    const bool shared = n_tokens > 0 ? ggml_nelements(cur) == n * n_tokens && n_ids != 1
++                                     : !(cur->ne[1] == n_ids && cur->ne[2] == 0);
+     if (shared) {
+         GGML_ASSERT(cur->ne[1] == n_tokens || (cur->ne[1] == 1 && cur->ne[2] == n_tokens));
+     } else {
+@@ -1055,6 +1059,12 @@ void llama_lamq_index::check_shapes() {
+                     bad("a part with cold experts has no slot map or is a float matrix");
+                 }
+                 const bool is_slab[5] = { true, true, p.kind == PART_NVFP4R, true, true };
++                for (int k = 0; k < 5; ++k) {
++                    // the store writes a cold expert to the device as it is in the file, and a bfloat16 tensor is loaded as float32
++                    if (is_slab[k] && p.slab_ref(k) >= 0 && tensors[p.slab_ref(k)].type == GGML_TYPE_BF16) {
++                        bad("a part with cold experts has a bfloat16 tensor, which the expert store cannot read");
++                    }
++                }
+                 for (int32_t ic = p.cold_first; ic < p.cold_first + p.cold_count; ++ic) {
+                     const cold_entry & c = cold[ic];
+                     if (c.expert < 0 || c.expert >= n_expert || inline_data[slot_map->offset + c.expert] != -1) {
+@@ -1278,7 +1288,7 @@ void llama_lamq_index::load_tensors(llama_lamq & lamq, bool no_alloc, std::vecto
+     struct dev_tensors {
+         ggml_context_ptr ctx;
+         std::map<int32_t, ggml_tensor *> made;                  // by index in `tensors`
+-        std::map<std::pair<int32_t, int>, ggml_tensor *> derived; // made here from the tensor: 0 nvfp4r as floats, 1 slot map without -1
++        std::map<std::pair<int32_t, int>, ggml_tensor *> derived; // made here from the tensor: 0 nvfp4r as floats, 1 slot map without -1, 2 row scale as float32
+         std::vector<std::pair<ggml_tensor *, std::vector<uint8_t>>> host; // tensors with data made here
+         // slabs of a split pack: the tensor's first slots are the resident experts, read from the tensor `second`
+         std::vector<std::pair<ggml_tensor *, int32_t>> slabs;
+@@ -1432,6 +1442,28 @@ void llama_lamq_index::load_tensors(llama_lamq & lamq, bool no_alloc, std::vecto
+         return d.derived[key] = t;
+     };
+ 
++    // a row scale as float32: the pack can have it as float16, and ggml_mul on the CPU takes float32 factors only
++    const auto row_scale_f32 = [&](ggml_backend_buffer_type_t buft, int32_t it) -> ggml_tensor * {
++        if (it < 0 || loaded_type(tensors[it]) == GGML_TYPE_F32) {
++            return get(buft, it);
++        }
++        dev_tensors & d = ctx_of(buft);
++        const auto key = std::make_pair(it, 2);
++        const auto found = d.derived.find(key);
++        if (found != d.derived.end()) {
++            return found->second;
++        }
++        const tensor & src = tensors[it];
++        ggml_tensor * t = host_tensor(d, GGML_TYPE_F32, src.ne, "lamq." + src.name + ".f32");
++        if (!no_alloc) {
++            const std::vector<float> values = read_f32(it);
++            std::vector<uint8_t> data(values.size() * sizeof(float));
++            memcpy(data.data(), values.data(), data.size());
++            d.host.emplace_back(t, std::move(data));
++        }
++        return d.derived[key] = t;
++    };
++
+     const auto slot_map0 = [&](ggml_backend_buffer_type_t buft, int32_t it) -> ggml_tensor * {
+         dev_tensors & d = ctx_of(buft);
+         const auto key = std::make_pair(it, 1);
+@@ -1581,7 +1613,7 @@ void llama_lamq_index::load_tensors(llama_lamq & lamq, bool no_alloc, std::vecto
+         llama_lamq_weight w;
+         w.signs_in  = get(h.buft, src.signs_in);
+         w.signs_out = get(h.buft, src.signs_out);
+-        w.row_scale = get(h.buft, src.row_scale);
++        w.row_scale = row_scale_f32(h.buft, src.row_scale);
+         w.lora_a    = get(h.buft, src.lora_a);
+         w.lora_b    = get(h.buft, src.lora_b);
+         w.row_perm  = get(h.buft, src.row_perm);
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 9a7f497..5bffc0e 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -389,6 +389,9 @@ target_include_directories(test-lamq-sweep PRIVATE ${PROJECT_SOURCE_DIR}/src)
+ # Qwen4's PLE n-gram hash and table reader against LAMQ's: test-lamq-ple <golden dir> [index.gguf]
+ llama_build(test-lamq-ple.cpp LINK llama)
+ target_include_directories(test-lamq-ple PRIVATE ${PROJECT_SOURCE_DIR}/src)
++# rows of a LAMQ pack through the CPU dequant op, from the index alone: test-lamq-rows -m index.gguf --spec rows.txt -o rows.f32
++llama_build(test-lamq-rows.cpp LINK llama)
++target_include_directories(test-lamq-rows PRIVATE ${PROJECT_SOURCE_DIR}/src)
+ llama_build_and_test(test-sleep.cpp LINK ggml)
+ llama_build_and_test(test-backend-sched.cpp LINK ggml)
+ 
+diff --git a/tests/test-lamq-ple.cpp b/tests/test-lamq-ple.cpp
+index 69605c4..e5edcdb 100644
+--- a/tests/test-lamq-ple.cpp
++++ b/tests/test-lamq-ple.cpp
+@@ -1,12 +1,14 @@
+ // Qwen4's PLE n-gram table in a LAMQ pack, against golden files from LAMQ's own code (lamq_ref.py ple-golden):
+ //
+-//   test-lamq-ple <golden dir> [index.gguf]
++//   test-lamq-ple <golden dir> [index.gguf [n_gpu_layers]]
+ //
+ // (1) Row ids: llama_lamq_ple_hash with signed arithmetic equals compute_qwen4_ngram_ids_np on every n-gram of
+ //     each set in hash.txt. The count of n-grams where unsigned arithmetic gives another row is printed too: a set
+ //     whose products reach the sign bit has some.
+ // (2) With an index GGUF: the rows in rows.ids.i32, read through the model's PLE reader, equal
+ //     PLETableReader.lookup_rows within 1e-5 of the largest value.
++// (3) With embd.txt in the golden directory (tools/verify_pack.py --embd-golden): the token embedding rows in
++//     embd.ids.i32, decoded by the model's reader, equal LAMQ's NumPy decoding within 1e-5 of the largest value.
+ 
+ #include "lamq-test.h"
+ 
+@@ -84,8 +86,15 @@ int main(int argc, char ** argv) {
+         llama_backend_init();
+         llama_model_params mparams = llama_model_default_params();
+         ggml_backend_dev_t no_devices[] = { nullptr };
+-        mparams.devices      = no_devices;
+-        mparams.n_gpu_layers = 0;
++        // a third argument: the number of layers on the GPU (the readers stay on the host; a large pack then does
++        // not keep its matrices in this process)
++        const int n_gpu_layers = argc > 3 ? atoi(argv[3]) : 0;
++        if (n_gpu_layers > 0) {
++            mparams.n_gpu_layers = n_gpu_layers;
++        } else {
++            mparams.devices      = no_devices;
++            mparams.n_gpu_layers = 0;
++        }
+         llama_model * model = llama_model_load_from_file(argv[2], mparams);
+         if (!model || !model->lamq.ple.handle) {
+             fprintf(stderr, "failed to load %s, or it has no PLE table\n", argv[2]);
+@@ -125,6 +134,39 @@ int main(int argc, char ** argv) {
+                 ok ? "PASS" : "FAIL", n_rows, dim, n_nonzero_rows, ple.buckets.size(), diff, ref_max);
+         n_fail += !ok;
+ 
++        // (3) token embedding rows, where the golden directory has them (embd.txt, embd.ids.i32, embd.ref.f32)
++        std::ifstream emeta(dir + "/embd.txt");
++        if (emeta) {
++            const llama_lamq_embd & embd = model->lamq.embd;
++            int64_t n_tok = 0, n_embd = 0;
++            emeta >> n_tok >> n_embd;
++            if (!emeta || !embd.handle || n_embd != embd.n_embd || !embd.host_rot) {
++                fprintf(stderr, "embd.txt: %" PRId64 " rows of %" PRId64 "; the model has no packed embedding of that width that is decoded on the host\n", n_tok, n_embd);
++                return 1;
++            }
++            const std::vector<int32_t> tok  = read_raw<int32_t>(dir + "/embd.ids.i32", n_tok);
++            const std::vector<float>   eref = read_raw<float>(dir + "/embd.ref.f32", n_tok * n_embd);
++            std::vector<float>   erows(n_tok * n_embd);
++            std::vector<int32_t> bucket(n_tok);
++            embd.decode(tok.data(), n_tok, erows.data(), bucket.data());
++            double ediff = 0.0, eref_max = 0.0;
++            std::vector<int64_t> per_bucket(embd.buckets.size(), 0);
++            for (int64_t i = 0; i < n_tok; ++i) {
++                per_bucket.at(bucket[i])++;
++            }
++            for (size_t k = 0; k < erows.size(); ++k) {
++                ediff    = std::isfinite(erows[k]) ? std::max(ediff, (double) std::fabs(erows[k] - eref[k])) : INFINITY;
++                eref_max = std::max(eref_max, (double) std::fabs(eref[k]));
++            }
++            const bool eok = eref_max > 0.0 && ediff <= 1e-5 * eref_max;
++            printf("%s embedding rows: %" PRId64 " rows of %" PRId64 ", rows per bucket", eok ? "PASS" : "FAIL", n_tok, n_embd);
++            for (int64_t c : per_bucket) {
++                printf(" %" PRId64, c);
++            }
++            printf(": max |difference| %.3e, max |reference| %.3e, limit 1e-5 of that\n", ediff, eref_max);
++            n_fail += !eok;
++        }
++
+         llama_model_free(model);
+         llama_backend_free();
+     }
+diff --git a/tests/test-lamq-rows.cpp b/tests/test-lamq-rows.cpp
+new file mode 100644
+index 0000000..90efbba
+--- /dev/null
++++ b/tests/test-lamq-rows.cpp
+@@ -0,0 +1,382 @@
++// Rows of the packed weights of a LAMQ pack, decoded with the CPU's GGML_OP_LAMQ_DEQUANT from the bytes the index
++// GGUF points at. Only the metadata is loaded (llama_lamq_index::load, the loader's own reader and checks) and
++// only the sampled rows are read, so this runs on a pack of any size in a few MB.
++//
++//   test-lamq-rows -m index.gguf --check-ranges
++//       every tensor of the index and every cold record lies inside its file (exit 1 otherwise)
++//   test-lamq-rows -m index.gguf --spec rows.txt -o rows.f32
++//       rows.txt, one line per sample:  <weight> <expert or -1> <row> <row> ...
++//       rows.f32: for each line, in order, the rows as n float32 each (n: the width of the weight's input)
++//
++// A row is a row of the pack's own matrix: before the weight's rotations, adapters, row scale and row order.
++// For a dense matrix the rows count through its parts; for experts they are rows of that expert, which is in a
++// slot of one part (resident) or a record of the part's cold file. Parts of the kinds RTR, HT and LM; a dense
++// matrix can also be nvfp4r, whose rows come from the loader's decoder (llama_lamq_nvfp4r_decode).
++
++#include "llama.h"
++#include "llama-lamq.h"
++#include "ggml-cpu.h"
++#include "gguf.h"
++
++#include <cinttypes>
++#include <cstdio>
++#include <cstring>
++#include <fstream>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++using index_t = llama_lamq_index;
++
++struct reader {
++    const index_t & idx;
++    std::vector<int> fds;
++
++    explicit reader(const index_t & idx) : idx(idx), fds(idx.files.size(), -1) {}
++    ~reader() {
++        for (int fd : fds) {
++            if (fd >= 0) {
++                close(fd);
++            }
++        }
++    }
++
++    // nbytes at `offset` of a file of the pack, or of the inline data (elements of 4 bytes)
++    std::vector<uint8_t> bytes(int32_t file, int64_t offset, size_t nbytes) {
++        std::vector<uint8_t> data(nbytes);
++        if (file == -1) {
++            if (offset < 0 || offset * 4 + nbytes > idx.inline_data.size() * 4) {
++                throw std::runtime_error("inline data out of range");
++            }
++            memcpy(data.data(), idx.inline_data.data() + offset, nbytes);
++            return data;
++        }
++        int & fd = fds.at(file);
++        const std::string path = idx.dir + "/" + idx.files[file];
++        if (fd < 0) {
++            fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
++            if (fd < 0) {
++                throw std::runtime_error("cannot open " + path);
++            }
++        }
++        if (pread(fd, data.data(), nbytes, (off_t) offset) != (ssize_t) nbytes) {
++            throw std::runtime_error("short read from " + path);
++        }
++        return data;
++    }
++};
++
++// a float tensor of the index as float32
++static std::vector<float> to_f32(const std::vector<uint8_t> & raw, ggml_type type) {
++    std::vector<float> out(raw.size() / ggml_type_size(type));
++    switch (type) {
++        case GGML_TYPE_F32:  memcpy(out.data(), raw.data(), raw.size()); break;
++        case GGML_TYPE_F16:  ggml_fp16_to_fp32_row((const ggml_fp16_t *) raw.data(), out.data(), (int64_t) out.size()); break;
++        case GGML_TYPE_BF16: ggml_bf16_to_fp32_row((const ggml_bf16_t *) raw.data(), out.data(), (int64_t) out.size()); break;
++        default: throw std::runtime_error("not a float tensor");
++    }
++    return out;
++}
++
++static int check_ranges(const index_t & idx) {
++    int n_bad = 0;
++    int64_t n_tensors = 0, n_cold = 0;
++    std::vector<int64_t> sizes(idx.files.size());
++    for (size_t i = 0; i < idx.files.size(); ++i) {
++        struct stat st;
++        const std::string path = idx.dir + "/" + idx.files[i];
++        if (stat(path.c_str(), &st) != 0) {
++            printf("BAD: cannot stat %s\n", path.c_str());
++            return 1;
++        }
++        sizes[i] = (int64_t) st.st_size;
++        if (sizes[i] != idx.file_sizes[i]) {
++            printf("BAD: %s has %" PRId64 " bytes, the index says %" PRId64 "\n", path.c_str(), sizes[i], idx.file_sizes[i]);
++            n_bad++;
++        }
++    }
++    const auto inside = [&](int32_t file, int64_t offset, int64_t nbytes, const std::string & what) {
++        const int64_t size = file == -1 ? (int64_t) idx.inline_data.size() * 4 : sizes.at(file);
++        const int64_t at   = file == -1 ? offset * 4 : offset;
++        if (file < -1 || at < 0 || nbytes < 0 || at > size || nbytes > size - at) {
++            printf("BAD: %s: %" PRId64 " bytes at %" PRId64 " of %s (%" PRId64 " bytes)\n", what.c_str(), nbytes, at,
++                    file == -1 ? "the inline data" : idx.files[file].c_str(), size);
++            n_bad++;
++        }
++    };
++    for (const auto & t : idx.tensors) {
++        inside(t.file, t.offset, t.n_bytes(), t.name);
++        n_tensors++;
++    }
++    for (const auto & w : idx.weights) {
++        for (const auto & p : w.parts) {
++            if (p.cold_count == 0) {
++                continue;
++            }
++            if (p.cold_first < 0 || p.cold_first + (int64_t) p.cold_count > (int64_t) idx.cold.size()) {
++                printf("BAD: %s: cold entries out of range\n", w.name.c_str());
++                n_bad++;
++                continue;
++            }
++            const int64_t slots = idx.tensors.at(p.codes).ne[2];
++            for (int32_t c = p.cold_first; c < p.cold_first + p.cold_count; ++c) {
++                for (int k = 0; k < 5; ++k) {
++                    const int32_t ref = p.slab_ref(k);
++                    const bool    has = ref >= 0 && (k != 2 || p.kind == index_t::PART_NVFP4R); // the table is shared otherwise
++                    if (has != (idx.cold[c].offset[k] >= 0)) {
++                        printf("BAD: %s: expert %d: tensor %d and its cold offset do not come together\n", w.name.c_str(), idx.cold[c].expert, k);
++                        n_bad++;
++                    }
++                    if (!has || idx.cold[c].offset[k] < 0) {
++                        continue;
++                    }
++                    // one slot of the part's tensor
++                    inside(p.cold_file, idx.cold[c].offset[k], idx.tensors[ref].n_bytes() / slots, w.name + " expert " + std::to_string(idx.cold[c].expert));
++                    n_cold++;
++                }
++            }
++        }
++    }
++    printf("ranges: %zu files, %" PRId64 " tensors, %" PRId64 " cold ranges of %zu cold records: %d outside their file\n",
++            idx.files.size(), n_tensors, n_cold, idx.cold.size(), n_bad);
++    return n_bad ? 1 : 0;
++}
++
++int main(int argc, char ** argv) {
++    std::string path_model, path_spec, path_out;
++    bool ranges = false;
++    for (int i = 1; i < argc; ++i) {
++        const std::string a = argv[i];
++        if (a == "-m" && i + 1 < argc) {
++            path_model = argv[++i];
++        } else if (a == "--spec" && i + 1 < argc) {
++            path_spec = argv[++i];
++        } else if (a == "-o" && i + 1 < argc) {
++            path_out = argv[++i];
++        } else if (a == "--check-ranges") {
++            ranges = true;
++        } else {
++            fprintf(stderr, "usage: %s -m index.gguf [--check-ranges] [--spec rows.txt -o rows.f32]\n", argv[0]);
++            return 2;
++        }
++    }
++    if (path_model.empty() || (!ranges && (path_spec.empty() || path_out.empty()))) {
++        fprintf(stderr, "usage: %s -m index.gguf [--check-ranges] [--spec rows.txt -o rows.f32]\n", argv[0]);
++        return 2;
++    }
++
++    try {
++        gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
++        gguf_context * meta = gguf_init_from_file(path_model.c_str(), gp);
++        if (!meta) {
++            throw std::runtime_error("cannot read " + path_model);
++        }
++        std::unique_ptr<index_t> pidx = index_t::load(meta, path_model);
++        gguf_free(meta);
++        if (!pidx) {
++            throw std::runtime_error(path_model + " is not a LAMQ index");
++        }
++        const index_t & idx = *pidx;
++        printf("index: %s, %zu weights, %zu tensors, %zu files, %zu cold records\n", idx.pack_format.c_str(), idx.weights.size(),
++                idx.tensors.size(), idx.files.size(), idx.cold.size());
++
++        if (ranges && check_ranges(idx) != 0) {
++            return 1;
++        }
++        if (path_spec.empty()) {
++            return 0;
++        }
++
++        reader rd(idx);
++        std::ifstream spec(path_spec);
++        FILE * fout = fopen(path_out.c_str(), "wb");
++        if (!spec || !fout) {
++            throw std::runtime_error("cannot open the spec or the output");
++        }
++        ggml_backend_t backend = ggml_backend_cpu_init();
++        ggml_backend_cpu_set_n_threads(backend, 2);
++
++        int64_t n_lines = 0, n_rows_total = 0, n_hot = 0, n_cold = 0;
++        std::string line;
++        while (std::getline(spec, line)) {
++            std::istringstream ss(line);
++            std::string name;
++            int64_t expert;
++            if (!(ss >> name >> expert)) {
++                continue;
++            }
++            std::vector<int64_t> rows;
++            for (int64_t r; ss >> r;) {
++                rows.push_back(r);
++            }
++            const auto found = idx.by_name.find(name);
++            if (found == idx.by_name.end()) {
++                throw std::runtime_error("no packed weight " + name);
++            }
++            const index_t::weight & w = idx.weights[found->second];
++            if ((w.kind == index_t::WEIGHT_EXPERTS) != (expert >= 0) || (w.kind != index_t::WEIGHT_EXPERTS && w.kind != index_t::WEIGHT_DENSE)) {
++                throw std::runtime_error(name + ": not a matrix of this kind");
++            }
++            if (expert >= w.n_expert && expert >= 0) {
++                throw std::runtime_error(name + ": no such expert");
++            }
++            const int64_t n = w.n_in;
++
++            // where each row is: the part, and the byte offsets of the part's first row of codes and scales
++            struct place {
++                const index_t::part * part;
++                int32_t file;
++                int64_t codes, scales, row; // offsets of row 0; the row in the part
++            };
++            std::vector<place> places;
++            if (expert < 0) {
++                for (int64_t r : rows) {
++                    int64_t first = 0;
++                    const index_t::part * part = nullptr;
++                    for (const auto & p : w.parts) {
++                        const int64_t m = idx.tensors.at(p.codes).ne[1];
++                        if (r >= first && r < first + m) {
++                            part = &p;
++                            break;
++                        }
++                        first += m;
++                    }
++                    if (!part || r < 0) {
++                        throw std::runtime_error(name + ": no row " + std::to_string(r));
++                    }
++                    if (part->scales < 0 || idx.tensors[part->codes].file != idx.tensors[part->scales].file) {
++                        throw std::runtime_error(name + ": unsupported part");
++                    }
++                    places.push_back({ part, idx.tensors[part->codes].file, idx.tensors[part->codes].offset, idx.tensors[part->scales].offset, r - first });
++                }
++            } else {
++                place pl = { nullptr, -1, 0, 0, 0 };
++                for (const auto & p : w.parts) {
++                    if (p.group != 0) {
++                        throw std::runtime_error(name + ": row groups are not supported here");
++                    }
++                    for (int32_t c = p.cold_first; c < p.cold_first + p.cold_count; ++c) {
++                        if (idx.cold[c].expert == expert) {
++                            if (pl.part) {
++                                throw std::runtime_error(name + ": expert in two places");
++                            }
++                            pl = { &p, p.cold_file, idx.cold[c].offset[0], idx.cold[c].offset[1], 0 };
++                            n_cold++;
++                        }
++                    }
++                    int64_t slot = -1;
++                    if (p.slot_map >= 0) {
++                        const auto & sm = idx.tensors[p.slot_map];
++                        if (sm.type != GGML_TYPE_I32 || sm.n_elements() != w.n_expert) {
++                            throw std::runtime_error(name + ": unexpected slot map");
++                        }
++                        const std::vector<uint8_t> raw = rd.bytes(sm.file, sm.offset + (sm.file == -1 ? expert : expert * 4), 4);
++                        int32_t s;
++                        memcpy(&s, raw.data(), 4);
++                        slot = s;
++                    } else if (p.cold_count == 0 && !(idx.tensors.at(p.codes).flags & index_t::TENSOR_NO_LOAD)) {
++                        slot = expert;
++                    }
++                    if (slot >= 0) {
++                        const auto & tc = idx.tensors.at(p.codes);
++                        const auto & ts = idx.tensors.at(p.scales);
++                        if (pl.part || slot >= tc.ne[2] || (tc.flags & index_t::TENSOR_NO_LOAD) || tc.file != ts.file) {
++                            throw std::runtime_error(name + ": expert in two places, or a slot out of range");
++                        }
++                        pl = { &p, tc.file,
++                               tc.offset + slot * tc.ne[0] * tc.ne[1] * (int64_t) ggml_type_size(tc.type),
++                               ts.offset + slot * ts.ne[0] * (int64_t) ggml_type_size(ts.type), 0 };
++                        n_hot++;
++                    }
++                }
++                if (!pl.part) {
++                    throw std::runtime_error(name + ": expert " + std::to_string(expert) + " is in no part");
++                }
++                for (int64_t r : rows) {
++                    if (r < 0 || r >= idx.tensors[pl.part->codes].ne[1]) {
++                        throw std::runtime_error(name + ": no row " + std::to_string(r));
++                    }
++                    pl.row = r;
++                    places.push_back(pl);
++                }
++            }
++
++            // one row at a time through the op
++            for (const place & pl : places) {
++                const index_t::part & p = *pl.part;
++                if (p.kind == index_t::PART_NVFP4R) {
++                    // decoded by the loader, not by the op: the same function on one row
++                    const auto & tc = idx.tensors.at(p.codes);
++                    const auto & ts = idx.tensors.at(p.scales);
++                    const auto & tt = idx.tensors.at(p.table);
++                    if (expert >= 0 || tc.ne[0] * 2 != n || ts.ne[0] * 16 != n || tc.type != GGML_TYPE_I8 || ts.type != GGML_TYPE_I8 || tt.n_elements() != 1) {
++                        throw std::runtime_error(name + ": unsupported nvfp4r part");
++                    }
++                    const std::vector<uint8_t> codes = rd.bytes(pl.file, pl.codes + pl.row * (n / 2), (size_t) n / 2);
++                    const std::vector<uint8_t> bs    = rd.bytes(pl.file, pl.scales + pl.row * (n / 16), (size_t) n / 16);
++                    const std::vector<float>   outer = to_f32(rd.bytes(tt.file, tt.offset, (size_t) tt.n_bytes()), tt.type);
++                    std::vector<float> out((size_t) n);
++                    llama_lamq_nvfp4r_decode(codes.data(), bs.data(), outer[0], n, 1, out.data());
++                    if (fwrite(out.data(), sizeof(float), out.size(), fout) != out.size()) {
++                        throw std::runtime_error("cannot write " + path_out);
++                    }
++                    n_rows_total++;
++                    continue;
++                }
++                if (p.kind != index_t::PART_RTR && p.kind != index_t::PART_HT && p.kind != index_t::PART_LM) {
++                    throw std::runtime_error(name + ": a part that is not RTR, HT or LM");
++                }
++                const auto & tc = idx.tensors.at(p.codes);
++                const auto & ts = idx.tensors.at(p.scales);
++                const auto & tt = idx.tensors.at(p.table);
++                const size_t row_bytes = (size_t) tc.ne[0] * ggml_type_size(tc.type);
++                if (row_bytes != ggml_lamq_row_size(p.fmt, n)) {
++                    throw std::runtime_error(name + ": the rows do not have the size of the format");
++                }
++                const std::vector<uint8_t> codes  = rd.bytes(pl.file, pl.codes + pl.row * (int64_t) row_bytes, row_bytes);
++                const std::vector<float>   scale  = to_f32(rd.bytes(pl.file, pl.scales + pl.row * (int64_t) ggml_type_size(ts.type), ggml_type_size(ts.type)), ts.type);
++                const std::vector<float>   table  = to_f32(rd.bytes(tt.file, tt.offset, (size_t) tt.n_bytes()), tt.type);
++
++                ggml_init_params ip = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true };
++                ggml_context * ctx = ggml_init(ip);
++                ggml_tensor * c = ggml_new_tensor_2d(ctx, tc.type, tc.ne[0], 1);
++                ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
++                ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, tt.ne[0], tt.ne[1]);
++                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
++                GGML_ASSERT(buf && ggml_nbytes(c) == codes.size() && ggml_nbytes(t) == table.size() * sizeof(float));
++                ggml_backend_tensor_set(c, codes.data(), 0, codes.size());
++                ggml_backend_tensor_set(s, scale.data(), 0, sizeof(float));
++                ggml_backend_tensor_set(t, table.data(), 0, ggml_nbytes(t));
++                ggml_tensor * wrow = ggml_lamq_dequant(ctx, c, s, t, p.fmt, n);
++                ggml_cgraph * gf = ggml_new_graph(ctx);
++                ggml_build_forward_expand(gf, wrow);
++                ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
++                GGML_ASSERT(ggml_gallocr_alloc_graph(galloc, gf));
++                GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
++                GGML_ASSERT(wrow->type == GGML_TYPE_F32 && ggml_nelements(wrow) == n);
++                std::vector<float> out((size_t) n);
++                ggml_backend_tensor_get(wrow, out.data(), 0, ggml_nbytes(wrow));
++                if (fwrite(out.data(), sizeof(float), out.size(), fout) != out.size()) {
++                    throw std::runtime_error("cannot write " + path_out);
++                }
++                ggml_gallocr_free(galloc);
++                ggml_backend_buffer_free(buf);
++                ggml_free(ctx);
++                n_rows_total++;
++            }
++            n_lines++;
++        }
++        fclose(fout);
++        ggml_backend_free(backend);
++        printf("rows: %" PRId64 " samples, %" PRId64 " rows (%" PRId64 " resident experts, %" PRId64 " cold experts)\n", n_lines, n_rows_total, n_hot, n_cold);
++    } catch (const std::exception & e) {
++        fprintf(stderr, "error: %s\n", e.what());
++        return 1;
++    }
++    return 0;
++}
