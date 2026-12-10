@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# Benchmark Qwen4-35B-A3B (LookAtMyQuant split pack) on this machine, with the launcher settings, and write a
+# result file that can be compared with bench/*.md from other machines.
+#
+#   tools/qwen4-bench                 # prompt 512 tokens, decode 128 tokens (twice; the second, warm run counts)
+#   tools/qwen4-bench --lamq-cache-mib 512
+#   LAMQ_ROUTER_MODE=fast tools/qwen4-bench
+#
+# Needs: the built binaries and the pack (README, "Running Qwen4"), python3 (no packages), vulkaninfo.
+# Takes about 2 to 3 minutes. Writes bench/<machine>-<date>.md and prints it.
+. "$(dirname "$(readlink -f "$0")")/qwen4-common.sh"
+
+lamq_setup "$@"
+work="${XDG_CACHE_HOME:-$HOME/.cache}/lamq-bench"
+mkdir -p "$work"
+
+# Prompts cut to an exact token count from a fixed English text.
+for n in 64 512; do
+    [ -s "$work/p$n.txt" ] || python3 -I "$PORT/tools/mk_prompt.py" "$BIN/llama-tokenize" "$INDEX" "$PORT/tests/m9a_prompt.txt" "$n" "$work/p$n.txt" \
+        || die "could not make the $n-token prompt"
+done
+
+hottest() {   # the hottest CPU/SoC sensor in C, if lm_sensors can see one
+    sensors 2>/dev/null | awk '/Tp0|SoC|Package|Tctl/ { if (match($0, /\+[0-9]+\.?[0-9]*/)) { v = substr($0, RSTART + 1, RLENGTH - 1) + 0; if (v > t) t = v } } END { if (t) print t }'
+}
+
+# run <name> <prompt file> <n_predict>: one llama-completion run under the launcher's scope; log in $work/<name>.log
+peak=0
+run() {
+    local name="$1" prompt="$2" n="$3"; shift 3
+    echo "qwen4-bench: $name ..." >&2
+    # shellcheck disable=SC2086
+    lamq_run llama-completion $COMMON -n "$n" --temp 0 -no-cnv -f "$prompt" "$@" > "$work/$name.out" 2> "$work/$name.log" < /dev/null &
+    local pid=$! t
+    while kill -0 $pid 2>/dev/null; do
+        t="$(hottest)"; [ -n "$t" ] && [ "${t%.*}" -gt "${peak%.*}" ] && peak="$t"
+        sleep 2
+    done
+    wait $pid || die "$name failed; see $work/$name.log"
+}
+pp_of() { sed -n 's/.*prompt eval time.*, *\([0-9.]*\) tokens per second.*/\1/p' "$1" | tail -1; }
+tg_of() { grep -a ' eval time' "$1" | grep -av prompt | sed -n 's/.*, *\([0-9.]*\) tokens per second.*/\1/p' | tail -1; }
+read_of() { grep -a '^lamq store' "$1" | tail -1 | sed -n 's/.*misses = [0-9]*, evictions[^,]*, read = \([0-9.]*\) MiB.*/\1/p'; }
+
+run decode-cold "$work/p64.txt" 128
+run decode "$work/p64.txt" 128
+run prompt512 "$work/p512.txt" 1
+
+pp="$(pp_of "$work/prompt512.log")"; tg="$(tg_of "$work/decode.log")"; tg_cold="$(tg_of "$work/decode-cold.log")"
+mib="$(read_of "$work/decode.log")"
+per_tok="$(awk -v m="${mib:-0}" 'BEGIN { if (m > 0) printf "%.1f", m / 191 }')"   # 63 prompt + 128 generated tokens
+
+model="$(tr -d '\0' < /proc/device-tree/model 2>/dev/null || echo unknown)"
+gpu="$(vulkaninfo --summary 2>/dev/null | sed -n 's/^[[:space:]]*deviceName *= *//p' | head -1)"
+driver="$(vulkaninfo --summary 2>/dev/null | sed -n 's/^[[:space:]]*driverInfo *= *//p' | head -1)"
+ram="$(awk '/MemTotal/ { printf "%.0f", $2 / 1048576 }' /proc/meminfo)"
+budget="$(lamq_gpu_budget_mib)"
+os="$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-unknown}")"
+head="$(cat "$PORT/patches/HEAD" 2>/dev/null | cut -c1-7)"
+slug="$(echo "$model" | tr 'A-Z' 'a-z' | sed 's/apple //; s/[^a-z0-9]\{1,\}/-/g; s/^-//; s/-$//')"
+file="$PORT/bench/$slug-$(date +%F).md"
+
+cat > "$file" <<MD
+# $model
+
+| | |
+|---|---|
+| Date | $(date +%F) |
+| GPU | ${gpu:-unknown} |
+| Vulkan driver | ${driver:-unknown} |
+| RAM (usable, MemTotal) | $ram GiB |
+| GPU budget at start | ${budget:-unknown} MiB |
+| OS, kernel | $os, $(uname -r) |
+| Port | patches up to \`${head:-unknown}\` |
+| Settings | expert cache $CACHE_MIB MiB, routers \`${LAMQ_ROUTER_MODE:-stock}\`, \`-t ${LAMQ_THREADS:-4} -c ${LAMQ_CTX:-4096} -ub 512\`, direct I/O |
+
+| Measurement | Result |
+|---|---:|
+| Prompt processing, 512 tokens | ${pp:-?} tok/s |
+| Decode, 128 tokens after a 64-token prompt (warm run) | ${tg:-?} tok/s |
+| Decode, same, first run after loading | ${tg_cold:-?} tok/s |
+| Flash read per token (warm decode run) | ${per_tok:-?} MiB |
+| Hottest sensor during the runs | ${peak:-?} °C |
+MD
+cat "$file"
+echo >&2
+echo "qwen4-bench: written to $file" >&2

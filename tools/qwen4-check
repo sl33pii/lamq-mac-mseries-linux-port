@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Check that the port computes correctly on this machine's GPU (run it once after building, before trusting it).
+#
+#   tools/qwen4-check
+#
+# (1) Every packed weight of the real pack (413 dense matrices and a sample of experts, hot and cold) is run on
+#     the CPU and then on the Vulkan GPU with the same inputs; each GPU result must be within 1e-4 (relative) of
+#     the CPU's, and no packed op may fall back to the CPU. This is the check that catches a shader that is wrong
+#     on a GPU generation the port was not developed on.
+# (2) A greedy answer to "What is 17 * 23?" must contain 391.
+# Needs only the built binaries and the pack. Takes about 1 to 5 minutes; about 150 MB of scratch in ~/.cache.
+. "$(dirname "$(readlink -f "$0")")/qwen4-common.sh"
+
+lamq_setup "$@"
+work="${XDG_CACHE_HOME:-$HOME/.cache}/lamq-check"
+rm -rf "$work"; mkdir -p "$work"
+fail=0
+check() { if [ "$1" -eq 0 ]; then echo "PASS: $2"; else echo "FAIL: $2"; fail=1; fi; }
+scope() { systemd-run --user --scope -q -p "CPUQuota=${LAMQ_CPU_QUOTA:-400%}" -p "MemoryMax=${LAMQ_MEMORY_MAX:-5G}" -p MemorySwapMax=0 "$@"; }
+
+echo "== (1) every packed weight, CPU against $(vulkaninfo --summary 2>/dev/null | sed -n 's/^[[:space:]]*deviceName *= *//p' | head -1) =="
+scope "$BIN/test-lamq-sweep" -m "$INDEX" -o "$work/cpu" --no-gpu --lamq-cache-mib 256 > "$work/cpu.log" 2>&1
+check $? "sweep on the CPU ($(grep -a '^sweep: [0-9]* dense' "$work/cpu.log" | cut -c8-))"
+scope "$BIN/test-lamq-sweep" -m "$INDEX" -o "$work/gpu" -ngl 99 --ref "$work/cpu" > "$work/gpu.log" 2>&1
+check $? "sweep on the GPU against the CPU: $(grep -a '^sweep: worst' "$work/gpu.log" | cut -c8-)"
+grep -aq '^sweep: packed ops off the device: 0' "$work/gpu.log"
+check $? "no packed op left the GPU ($(grep -a '^sweep: packed ops' "$work/gpu.log" | cut -c8-))"
+rm -f "$work"/*.bin
+
+echo "== (2) one answer =="
+# shellcheck disable=SC2086
+lamq_run llama-completion $COMMON --jinja -n 160 --temp 0 -no-cnv --no-display-prompt -p "What is 17 * 23? Answer with the number." > "$work/answer.out" 2> "$work/answer.log" < /dev/null
+rc=$?
+grep -q 391 "$work/answer.out"
+check $? "greedy answer contains 391 (exit $rc): $(tr '\n' ' ' < "$work/answer.out" | cut -c1-120)"
+
+if [ $fail -eq 0 ]; then echo "QWEN4 CHECK: PASS"; else echo "QWEN4 CHECK: FAIL (logs in $work)"; fi
+exit $fail

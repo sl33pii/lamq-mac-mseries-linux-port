@@ -779,6 +779,12 @@ Non-blocking notes:
 
 ## Log (newest first)
 
+- 2026-12-10: Added the following, at the user's request:
+  - `SETUP.md`: setup from scratch and porting to other M-series Macs running Linux.
+  - `tools/qwen4-check`: CPU vs GPU sweep of every packed weight plus a known answer. PASS on the M3 Pro in 66 s, worst 6.6e-07.
+  - `tools/qwen4-bench`: writes `bench/<mac>-<date>.md`. The M3 Pro reference run gave 44.7 tok/s prompt (512 tokens), 5.5 tok/s decode, 85.3 MiB/token, 70 °C.
+  - `tools/build.sh` now creates `logs/`.
+
 - 2026-12-10: **M9b PASS-with-notes (round 2, closed by the orchestrator), so M9 and the goal are reached.**
   - Applied the reviewer's tested fix: one-shot `tools/qwen4-chat` sets `enable_thinking = false` in a copy of the pack's chat template, because `llama-completion` ignores `--reasoning`.
   - Made the launchers symlink-safe (`readlink -f`).

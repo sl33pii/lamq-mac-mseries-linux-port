@@ -7,6 +7,7 @@ set -u
 PORT="$(cd "$(dirname "$0")/.." && pwd)"
 JOBS="${1:?jobs}"; shift
 UNIT="lamq-build-$$"
+mkdir -p "$PORT/logs"
 QUOTA=$((JOBS * 100))
 [ "$QUOTA" -gt 300 ] && { echo "at most 3 jobs"; exit 1; }
 
