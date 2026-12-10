@@ -94,6 +94,7 @@ Gates, disk and RAM use for each milestone are in PLAN.md. Effort is in working 
 | 10 | Real Inkling 3.9 GB (optional) | 5 | TODO | | | |
 | 11 | Inkling flash split (optional) | 5–8 | TODO | | | |
 | 12 | Qwen3.5-4B LAMQ 2 pack, 1.2 GB (optional, user-requested) | ~2 | TODO | | | After M9; see PLAN.md §M12 |
+| 13 | Qwen3.8-27B LAMQ 2 pack, 7.2 GB (optional, user-requested; expect ~1–2 tok/s) | ~2–3 | TODO | | | After M12; see PLAN.md §M13 |
 
 **Defaults taken from PLAN.md §8, unless the user changes them:**
 - Inkling runs only as a synthetic model before Qwen4; real Inkling packs wait for M10–M11.
@@ -400,6 +401,8 @@ Non-blocking notes:
 5. **Smaller remarks.** The stock unsigned hash went through the same refactor and is unchanged in effect (`src/llama-lamq.cpp:283`; `test-llama-archs` for `qwen4exp` passes). The LAMQ PLE path reads its rows in `set_input` with one `pread` per row plus a scan of up to 4,095 bucket bytes: about 16 rows per token and PLE layer in the real model, fine for decoding, worth timing on a long prompt in M9. The gate takes 13 seconds.
 
 ## Log (newest first)
+
+- 2026-12-10: User asked for optional M13: Qwen3.8-27B LookAtMyQuant 2 pack (7.2 GB), after M12. Told them the expected speed is ~1–2 tok/s (dense 27B, kernel at ~58 G weights/s, pack larger than the GPU budget).
 
 - 2026-12-10: User asked for an optional milestone M12: Qwen3.5-4B LookAtMyQuant 2 pack (1.2 GB) on the GPU, after M9. Added to PLAN.md and the table.
 

@@ -453,6 +453,16 @@ First whole model through the port. Uses the mini fixture (hidden 256, 6 layers,
 | Download | `Qwen3.5-4B-LookAtMyQuant-1.2GB`, ~1.23 GB (under the 10 GB rule). Not the drafter repo, not Turbo4 (new format), never Bartleby. |
 | Order | After M9 (the goal). Independent of M10–M11; can run before them. |
 
+### M13 (optional, user-requested 2026-12-10). Qwen3.8-27B LookAtMyQuant 2 pack, 7.2 GB — ~2–3 days
+
+| | |
+|---|---|
+| Work | Run `shinmegamiboson/Qwen3.8-27B-LookAtMyQuant-7.2GB` (LAMQ 2 recipe, 2.1 bits per weight, dense) on top of M12's Qwen3.5 converter; LAMQ runs both through the same `q35` runtime code. Differences to handle: (a) the output head is stored apart from the embedding (`runtime_mlx/runtime.py` around line 506/540); (b) the pack (7.2 GB) exceeds the GPU budget (~5.6 GiB), so split layers between Vulkan and CPU (`-ngl N`); measure the largest N that fits, since the memory-fit pass doesn't count packed tensors (Review M5 note 3); (c) metadata-only inventory first, as in M12, to confirm architecture and formats match llama.cpp's `qwen35`; stop and report if they don't. The bundled drafter repo is out of scope. |
+| Gate | (1) Format inventory and 0 mismatching float32 values on 64 random rows of 8 linears vs LAMQ's NumPy decoders. (2) Per-weight sweep, Vulkan vs CPU, on the GPU-resident layers: ≤ 1e-4. (3) Whole model vs the reference (LAMQ's own runtime on CPU if it fits under 5 GB per process, otherwise a dense twin of a layer subset) on 2 fixed prompts × 64 tokens: mean KL < 1e-2, top-1 ≥ 95%. (4) `llama-completion` with the measured `-ngl` gives coherent text; report prompt and decode tok/s. Expected decode about 1–2 tok/s; slow speed is not a failure. |
+| Disk / RAM | +7.3 GB / ~5.5 GB GPU + rest on CPU; stay under the 25 GB free-disk floor (the Qwen4 pack is 18.6 GB, so check `df` before downloading) |
+| Download | `Qwen3.8-27B-LookAtMyQuant-7.2GB`, ~7.2 GB (under the 10 GB rule). Not the drafter repo. |
+| Order | After M12. |
+
 ### Milestone overview
 
 | # | Milestone | Effort (days) | Download | Disk added | Peak RAM |
@@ -471,6 +481,7 @@ First whole model through the port. Uses the mini fixture (hidden 256, 6 layers,
 | 10 | Real Inkling 3.9 GB (optional) | 5 | 3.85 GB | 3.9 GB | 5 GB |
 | 11 | Inkling flash split (optional) | 5–8 | 9.46 GB | 9.5 GB | 5 GB |
 | 12 | Qwen3.5-4B LAMQ 2 pack (optional) | ~2 | 1.23 GB | 1.3 GB | 2 GB |
+| 13 | Qwen3.8-27B LAMQ 2 pack (optional) | ~2–3 | 7.2 GB | 7.3 GB | ~5.5 GB GPU + CPU |
 
 ---
 
