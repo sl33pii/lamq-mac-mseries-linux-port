@@ -120,7 +120,7 @@ run "$BIN/test-lamq-ple" "$OUT/ple_neg" "$INDEX" 99 > "$OUT/ple_neg.log" 2>&1
 check $? "(5) negative control: one changed id fails the PLE rows and the embedding rows"
 
 echo "== (7) sweep through the store, CPU against Vulkan =="
-run "$BIN/test-lamq-sweep" -m "$INDEX" -o "$OUT/sw_cpu" --no-gpu --lamq-cache-mib 256 > "$OUT/sw_cpu.log" 2>&1
+run2c "$BIN/test-lamq-sweep" -m "$INDEX" -o "$OUT/sw_cpu" --no-gpu --lamq-cache-mib 256 > "$OUT/sw_cpu.log" 2>&1
 check $? "(7) sweep on the CPU ($(grep -a '^sweep: [0-9]* dense' "$OUT/sw_cpu.log" | cut -c8-))"
 run "$BIN/test-lamq-sweep" -m "$INDEX" -o "$OUT/sw_vk" -ngl 99 --ref "$OUT/sw_cpu" > "$OUT/sw_vk.log" 2>&1
 check $? "(7) sweep on Vulkan against the CPU: $(grep -a '^sweep: worst' "$OUT/sw_vk.log" | cut -c8-); $(grep -a '^sweep: packed ops' "$OUT/sw_vk.log" | cut -c8-)"

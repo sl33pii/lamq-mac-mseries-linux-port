@@ -1,0 +1,189 @@
+From 7ecc2bf5c6056c40ad1d7906d200a2c0f16bb17a Mon Sep 17 00:00:00 2001
+From: sl33pii <45739759+sl33pii@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 03:57:57 -0300
+Subject: [PATCH 10/10] lamq: replay of expert ids from a file
+ (LLAMA_LAMQ_REPLAY_IDS), name filter for the node dump of llama-lamq-logits
+
+---
+ src/llama-graph.cpp               | 95 +++++++++++++++++++++++++++++++
+ tools/lamq-logits/lamq-logits.cpp | 31 +++++++++-
+ 2 files changed, 125 insertions(+), 1 deletion(-)
+
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 63e946c..2c366fb 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -453,6 +453,86 @@ bool llm_graph_input_moe_ids::can_reuse(const llm_graph_params & params) {
+     return res;
+ }
+ 
++// debug: expert ids of another run in place of the router's top-k (env: LLAMA_LAMQ_REPLAY_IDS)
++// the file is a .npy of int32 [positions, layers, experts per token]; the weights stay the router's own probabilities of these experts
++struct llama_lamq_replay_ids {
++    int64_t n_pos   = 0;
++    int64_t n_layer = 0;
++    int64_t n_used  = 0;
++    std::vector<int32_t> ids;
++};
++
++static const llama_lamq_replay_ids * llama_lamq_replay() {
++    static const std::unique_ptr<llama_lamq_replay_ids> loaded = []() -> std::unique_ptr<llama_lamq_replay_ids> {
++        const char * path = getenv("LLAMA_LAMQ_REPLAY_IDS");
++        if (path == nullptr || path[0] == '\0') {
++            return nullptr;
++        }
++        FILE * f = fopen(path, "rb");
++        if (f == nullptr) {
++            throw std::runtime_error(format("LLAMA_LAMQ_REPLAY_IDS: cannot open %s", path));
++        }
++        auto r = std::make_unique<llama_lamq_replay_ids>();
++        unsigned char head[10];
++        bool ok = fread(head, 1, 10, f) == 10 && memcmp(head, "\x93NUMPY\x01\x00", 8) == 0;
++        std::string dict(ok ? head[8] | (head[9] << 8) : 0, '\0');
++        ok = ok && fread(dict.data(), 1, dict.size(), f) == dict.size();
++        long long a = 0, b = 0, c = 0;
++        const size_t at = dict.find("'shape': (");
++        ok = ok && dict.find("'descr': '<i4'") != std::string::npos && dict.find("'fortran_order': False") != std::string::npos
++                && at != std::string::npos && sscanf(dict.c_str() + at, "'shape': (%lld, %lld, %lld)", &a, &b, &c) == 3 && a > 0 && b > 0 && c > 0;
++        if (ok) {
++            r->n_pos = a; r->n_layer = b; r->n_used = c;
++            r->ids.resize((size_t) (a*b*c));
++            ok = fread(r->ids.data(), sizeof(int32_t), r->ids.size(), f) == r->ids.size();
++        }
++        fclose(f);
++        if (!ok) {
++            throw std::runtime_error(format("LLAMA_LAMQ_REPLAY_IDS: %s is not a little-endian int32 .npy of shape [positions, layers, experts]", path));
++        }
++        LLAMA_LOG_WARN("%s: replaying the expert ids of %s (%lld positions, %lld layers, %lld experts per token): debug only\n",
++                __func__, path, a, b, c);
++        return r;
++    }();
++    return loaded.get();
++}
++
++class llm_graph_input_lamq_replay : public llm_graph_input_i {
++public:
++    llm_graph_input_lamq_replay(const llama_lamq_replay_ids & replay, int il, int64_t n_expert) : replay(replay), il(il), n_expert(n_expert) {}
++
++    void set_input(const llama_ubatch * ubatch) override {
++        GGML_ASSERT(ggml_backend_buffer_is_host(ids->buffer));
++        const int64_t n_used   = ids->ne[0];
++        const int64_t n_tokens = ids->ne[1];
++        GGML_ASSERT(ubatch->pos != nullptr && n_tokens == ubatch->n_tokens);
++        int32_t * data = (int32_t *) ids->data;
++        for (int64_t i = 0; i < n_tokens; ++i) {
++            const int64_t pos = ubatch->pos[i];
++            if (pos < 0 || pos >= replay.n_pos) {
++                GGML_ABORT("LLAMA_LAMQ_REPLAY_IDS: position %lld is outside the %lld replayed positions", (long long) pos, (long long) replay.n_pos);
++            }
++            const int32_t * src = replay.ids.data() + (pos*replay.n_layer + il)*replay.n_used;
++            for (int64_t j = 0; j < n_used; ++j) {
++                if (src[j] < 0 || src[j] >= n_expert) {
++                    GGML_ABORT("LLAMA_LAMQ_REPLAY_IDS: expert %d at position %lld, layer %d", src[j], (long long) pos, il);
++                }
++                data[i*n_used + j] = src[j];
++            }
++        }
++    }
++
++    bool can_reuse(const llm_graph_params & params) override {
++        return ids->ne[1] == params.ubatch.n_tokens;
++    }
++
++    ggml_tensor * ids = nullptr; // I32 [n_expert_used, n_tokens]
++
++    const llama_lamq_replay_ids & replay;
++    const int     il;
++    const int64_t n_expert;
++};
++
+ bool llm_graph_pools_spans(const llama_cparams & cparams) {
+     return cparams.embeddings && (
+         cparams.pooling_type == LLAMA_POOLING_TYPE_MEAN ||
+@@ -2563,6 +2643,21 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
+         cb(selected_experts->src[0], "ffn_moe_argsort", il);
+     }
++    if (const llama_lamq_replay_ids * replay = selected_experts_in == nullptr && n_expert == hparams.n_expert ? llama_lamq_replay() : nullptr) {
++        if (il < 0 || il >= replay->n_layer || replay->n_used != n_expert_used) {
++            throw std::runtime_error(format("LLAMA_LAMQ_REPLAY_IDS: layer %d with %lld experts per token is not in the file (%lld layers, %lld experts)",
++                    il, (long long) n_expert_used, (long long) replay->n_layer, (long long) replay->n_used));
++        }
++        // the router's own choice stays in the graph, to count the flips against the replayed run
++        cb(selected_experts, "ffn_moe_topk_router", il);
++        ggml_build_forward_expand(gf, selected_experts);
++
++        auto inp = std::make_unique<llm_graph_input_lamq_replay>(*replay, il, n_expert);
++        inp->ids = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_expert_used, n_tokens);
++        ggml_set_input(inp->ids);
++        selected_experts = inp->ids;
++        res->add_input(std::move(inp));
++    }
+     cb(selected_experts, "ffn_moe_topk", il);
+ 
+     if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
+diff --git a/tools/lamq-logits/lamq-logits.cpp b/tools/lamq-logits/lamq-logits.cpp
+index d68ad2d..a722762 100644
+--- a/tools/lamq-logits/lamq-logits.cpp
++++ b/tools/lamq-logits/lamq-logits.cpp
+@@ -11,6 +11,7 @@
+ #include "llama.h"
+ #include "ggml-backend.h"
+ 
++#include <algorithm>
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -41,8 +42,26 @@ static bool write_npy(const std::string & path, const std::vector<float> & data,
+ static FILE * g_dump_idx = nullptr;
+ static FILE * g_dump_bin = nullptr;
+ 
++// --dump-filter: name prefixes; without it every node is written (do not do that on the real model)
++static std::vector<std::string> g_dump_filter;
++
++static bool dump_wanted(const struct ggml_tensor * t) {
++    if (g_dump_filter.empty()) {
++        return true;
++    }
++    for (const auto & f : g_dump_filter) {
++        if (strncmp(t->name, f.c_str(), f.size()) == 0) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ static bool dump_cb(struct ggml_tensor * t, bool ask, void *) {
+     if (ask) {
++        return dump_wanted(t);
++    }
++    if (!dump_wanted(t)) {
+         return true;
+     }
+     const size_t n = ggml_nbytes(t);
+@@ -104,6 +123,16 @@ int main(int argc, char ** argv) {
+             decode_from = atoi(next());
+         } else if (arg == "--dump") {
+             path_dump = next();
++        } else if (arg == "--dump-filter") {
++            std::string list = next();
++            size_t from = 0;
++            while (from <= list.size()) {
++                const size_t to = std::min(list.find(',', from), list.size());
++                if (to > from) {
++                    g_dump_filter.push_back(list.substr(from, to - from));
++                }
++                from = to + 1;
++            }
+         } else if (arg == "-ub") {
+             n_ubatch = atoi(next());
+         } else if (arg == "--lamq-cache-mib") {
+@@ -116,7 +145,7 @@ int main(int argc, char ** argv) {
+         }
+     }
+     if (path_model.empty() || path_out.empty() || tokens.empty()) {
+-        fprintf(stderr, "usage: %s -m model.gguf --tokens 1,2,3 -o logits.npy [-ngl N] [--no-gpu] [-t N] [-c N] [--decode-from K] [--dump prefix] [-ub N] [--lamq-cache-mib N] [--lamq-router-mode MODE]\n", argv[0]);
++        fprintf(stderr, "usage: %s -m model.gguf --tokens 1,2,3 -o logits.npy [-ngl N] [--no-gpu] [-t N] [-c N] [--decode-from K] [--dump prefix [--dump-filter name,name]] [-ub N] [--lamq-cache-mib N] [--lamq-router-mode MODE]\n", argv[0]);
+         return 2;
+     }
+ 
