@@ -9,13 +9,21 @@ Usage (with the LAMQ venv's python):
                                           (expert rows in 128-row groups), rg-mixed: with mixed formats per expert
   lamq_ref.py golden <out dir>            golden vectors for test-lamq-ops (gate M1)
   lamq_ref.py golden-m3 <out dir>         golden vectors for test-lamq-rot (gate M3)
-  lamq_ref.py qwen4-fixture <out dir> [rowscale]
+  lamq_ref.py qwen4-fixture <out dir> [rowscale|fewfmt]
                                           build LAMQ's synthetic Qwen4 packs (<out dir>/qwen4_whole, qwen4_split,
                                           qwen4_drafter) and the logits of LAMQ's PyTorch runtime on the CPU for the
                                           whole pack (<out dir>/whole_logits.npy; 45 tokens, indexer budget 16).
                                           rowscale: with a stage4 row scale on two linears, which the fixture lacks
+                                          fewfmt: the experts in two formats (rtr2, rtr3) as in the released packs, so
+                                          that several cold experts share a slab (the fixture has one format each).
+                                          Also the logits of the split pack: split_logits.npy with the default
+                                          routers and split_<mode>_logits.npy for the manifest's other router modes
   lamq_ref.py ple-golden <pack dir> <out dir>
                                           golden files for test-lamq-ple (gate M5): n-gram row ids and table rows
+  lamq_ref.py qwen4-router-pack <fixture dir> <mode> <out dir>
+                                          a copy of <fixture dir>/qwen4_whole whose routers (mlp.gate.weight) are
+                                          those of the split pack's router mode <mode>: the whole pack that a split
+                                          pack in that mode has to equal
   lamq_ref.py qwen4-perturb <pack dir> <out dir> <file>:<tensor>:<flat index>:<neg|bitK|mulF>
                                           a copy of the pack with one value changed in place (negated, bit K
                                           flipped, or multiplied by F); every file keeps its size
@@ -376,7 +384,8 @@ def cmd_qwen4_fixture(out, variant=None):
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
-    whole, split, drafter = tq._make_mini_qwen4_fixture(out)
+    formats = ("rtr2", "rtr2", "rtr3", "rtr2") if variant == "fewfmt" else None
+    whole, split, drafter = tq._make_mini_qwen4_fixture(out, expert_formats=formats)
 
     if variant == "rowscale":
         # the pack format has a per-row scale on a linear (stage 4 of LAMQ's pipeline); the fixture has none
@@ -398,7 +407,20 @@ def cmd_qwen4_fixture(out, variant=None):
     logits = m.forward(torch.tensor([QWEN4_TOKENS])).detach().float().numpy()[0]
     m.close()
     np.save(out / "whole_logits.npy", logits)
-    print(f"qwen4 mini fixture{' with row scales' if variant else ''}: {whole} ({sum(p.stat().st_size for p in whole.iterdir()) / 1e6:.1f} MB), "
+
+    # the split pack, with each router mode
+    manifest = json.loads((split / "manifest.json").read_text())
+    for mode in manifest.get("router_modes", []):
+        m = Qwen4CUDAModel(split, device="cpu", kv_mode="bf16", router_mode=mode)
+        m.config.indexer_budget = 16
+        split_logits = m.forward(torch.tensor([QWEN4_TOKENS])).detach().float().numpy()[0]
+        stats = (m.cold_store.hits, m.cold_store.misses)
+        m.close()
+        default = mode == manifest.get("default_router_mode")
+        np.save(out / ("split_logits.npy" if default else f"split_{mode}_logits.npy"), split_logits)
+        print(f"split pack, router mode {mode}: max |difference| to the whole pack {np.abs(split_logits - logits).max():.3e}, "
+              f"cold store hits {stats[0]}, misses {stats[1]}")
+    print(f"qwen4 mini fixture{' (' + variant + ')' if variant else ''}: {whole} ({sum(p.stat().st_size for p in whole.iterdir()) / 1e6:.1f} MB), "
           f"reference logits {logits.shape}")
 
 
@@ -454,6 +476,28 @@ def cmd_ple_golden(pack, out):
     print(f"ple-golden: 256 of {reader.num_rows} rows, rows per bucket {np.bincount(bucket_ids[ids]).tolist()}")
 
 
+def cmd_qwen4_router_pack(fixture, mode, out):
+    import shutil
+    from safetensors.torch import load_file, save_file
+
+    if out.exists():
+        shutil.rmtree(out)
+    shutil.copytree(fixture / "qwen4_whole", out)
+    split = load_file(str(fixture / "qwen4_split" / "steering.safetensors"))
+    steering = load_file(str(out / "steering.safetensors"))
+    n = 0
+    for name in list(steering):
+        if name.endswith(".mlp.gate.weight"):
+            layer = int(name.split(".layers.")[1].split(".")[0])
+            router = split[f"split.routers.{mode}.layer_{layer:02d}"]
+            assert router.shape == steering[name].shape and router.dtype == steering[name].dtype
+            steering[name] = router.clone()
+            n += 1
+    assert n > 0
+    save_file(steering, str(out / "steering.safetensors"))
+    print(f"qwen4-router-pack: {out} with the {n} routers of mode {mode}")
+
+
 def cmd_qwen4_perturb(pack, out, spec):
     import shutil
     import struct
@@ -463,6 +507,16 @@ def cmd_qwen4_perturb(pack, out, spec):
         shutil.rmtree(out)
     shutil.copytree(pack, out)
     path = out / file
+    if tensor == "@":
+        # a file without a header (a cold expert file): the byte at <index>
+        with open(path, "r+b") as f:
+            f.seek(int(index))
+            old = f.read(1)[0]
+            assert op.startswith("bit")
+            f.seek(int(index))
+            f.write(bytes([old ^ (1 << int(op[3:]))]))
+        print(f"qwen4-perturb: {file} byte {index} {old} -> {old ^ (1 << int(op[3:]))}")
+        return
     with open(path, "r+b") as f:
         n = struct.unpack("<Q", f.read(8))[0]
         info = json.loads(f.read(n))[tensor]
@@ -492,10 +546,12 @@ def cmd_qwen4_perturb(pack, out, spec):
 
 if __name__ == "__main__":
     cmds = {"golden": cmd_golden, "golden-m3": cmd_golden_m3, "inkling-fixture": cmd_inkling_fixture}
-    if len(sys.argv) in (3, 4) and sys.argv[1] == "qwen4-fixture" and sys.argv[3:] in ([], ["rowscale"]):
+    if len(sys.argv) in (3, 4) and sys.argv[1] == "qwen4-fixture" and sys.argv[3:] in ([], ["rowscale"], ["fewfmt"]):
         cmd_qwen4_fixture(Path(sys.argv[2]), *sys.argv[3:])
     elif len(sys.argv) == 4 and sys.argv[1] == "ple-golden":
         cmd_ple_golden(Path(sys.argv[2]), Path(sys.argv[3]))
+    elif len(sys.argv) == 5 and sys.argv[1] == "qwen4-router-pack":
+        cmd_qwen4_router_pack(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]))
     elif len(sys.argv) == 5 and sys.argv[1] == "qwen4-perturb":
         cmd_qwen4_perturb(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
     elif len(sys.argv) == 4 and sys.argv[1] == "inkling-fixture" and sys.argv[3] in ("v1", "rg", "rg-mixed"):

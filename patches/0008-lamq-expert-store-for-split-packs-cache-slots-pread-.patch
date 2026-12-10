@@ -1,0 +1,2107 @@
+From 4c6ba10974a827bba7a8228d06573054da1b0d3c Mon Sep 17 00:00:00 2001
+From: sl33pii <45739759+sl33pii@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 02:44:53 -0300
+Subject: [PATCH 8/8] lamq: expert store for split packs (cache slots, pread of
+ cold experts, router modes)
+
+Qwen4 split packs (qwen4-packed-1-split) through the index GGUF: the converter lists the cold experts of each
+slab and the routers of each mode; the loader gives every expert slab cache slots after its resident ones.
+llama_lamq_store reads a selected cold expert into a cache slot before the expert matmuls run: through the
+scheduler's copy callback when the slabs are on a device, through a custom op on the CPU. Each slab evicts its
+least recently used expert; n_ubatch is limited to the tokens whose experts fit the cache.
+
+New: --lamq-cache-mib, --lamq-router-mode (llama_model_params.lamq_cache_mib, .lamq_router_mode),
+LLAMA_LAMQ_DIRECT_IO, LLAMA_LAMQ_CACHE_SLOTS. test-lamq-sweep runs the experts of a split pack through the
+store and fails when -ngl is given and no GPU device comes up.
+---
+ common/arg.cpp                    |  17 ++
+ common/common.cpp                 |   2 +
+ common/common.h                   |   2 +
+ conversion/lamq.py                | 170 ++++++++---
+ include/llama.h                   |   5 +
+ src/CMakeLists.txt                |   1 +
+ src/llama-context.cpp             |  20 ++
+ src/llama-graph.cpp               |   3 +-
+ src/llama-graph.h                 |   4 +
+ src/llama-lamq-store.cpp          | 478 ++++++++++++++++++++++++++++++
+ src/llama-lamq-store.h            | 105 +++++++
+ src/llama-lamq.cpp                | 327 ++++++++++++++++++--
+ src/llama-lamq.h                  |  67 ++++-
+ src/llama-model.cpp               |  26 +-
+ tests/test-lamq-sweep.cpp         | 187 +++++++++---
+ tools/lamq-logits/lamq-logits.cpp |  18 +-
+ 16 files changed, 1325 insertions(+), 107 deletions(-)
+ create mode 100644 src/llama-lamq-store.cpp
+ create mode 100644 src/llama-lamq-store.h
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 09650bf..082405a 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2770,6 +2770,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.moe_cache_size = (size_t) value*1024*1024;
+         }
+     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
++    add_opt(common_arg(
++        {"--lamq-cache-mib"}, "N",
++        "LAMQ split packs: GPU cache size in MiB for the experts that are read from the pack on demand (default: 1024)",
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("invalid value");
++            }
++            params.lamq_cache_mib = value;
++        }
++    ).set_env("LLAMA_ARG_LAMQ_CACHE_MIB"));
++    add_opt(common_arg(
++        {"--lamq-router-mode"}, "MODE",
++        "LAMQ split packs: the router mode, one of the pack's (default: the pack's default mode)",
++        [](common_params & params, const std::string & value) {
++            params.lamq_router_mode = value;
++        }
++    ).set_env("LLAMA_ARG_LAMQ_ROUTER_MODE"));
+     add_opt(common_arg(
+         {"--moe-cache-cpu-share"}, "F",
+         string_format("share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: %.2f)", (double) params.moe_cache_cpu_share),
+diff --git a/common/common.cpp b/common/common.cpp
+index 89361c9..fc8f31f 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1724,6 +1724,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+     mparams.progress_callback           = params.load_progress_callback;
+     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
+     mparams.no_alloc                    = params.no_alloc;
++    mparams.lamq_cache_mib              = params.lamq_cache_mib;
++    mparams.lamq_router_mode            = params.lamq_router_mode.empty() ? nullptr : params.lamq_router_mode.c_str();
+     mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+ 
+     return mparams;
+diff --git a/common/common.h b/common/common.h
+index 1c2b692..6edad00 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -622,6 +622,8 @@ struct common_params {
+     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
+     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+ 
++    int32_t     lamq_cache_mib = -1; // LAMQ split packs: device cache for the experts read on demand, in MiB (negative: default)
++    std::string lamq_router_mode;    // LAMQ split packs: router mode (empty: the pack's default)
+     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
+ 
+diff --git a/conversion/lamq.py b/conversion/lamq.py
+index 1bc173e..e7569d7 100644
+--- a/conversion/lamq.py
++++ b/conversion/lamq.py
+@@ -6,8 +6,8 @@ src/llama-lamq.h. The packed weights are not copied. By default the GGUF is writ
+ 
+     python -m conversion.lamq <pack dir> [--outfile index.gguf] [--outtype f32|f16|auto]
+ 
+-Supported: Inkling-2 packs ("inkling2-packed-v1"), whole packs without NVFP4 experts, and whole Qwen4 packs
+-("qwen4-packed-1").
++Supported: Inkling-2 packs ("inkling2-packed-v1"), whole packs without NVFP4 experts, and whole and split Qwen4 packs
++("qwen4-packed-1", "qwen4-packed-1-split").
+ """
+ from __future__ import annotations
+ 
+@@ -120,6 +120,7 @@ class LamqIndex:
+         self.weights: list[dict] = []
+         self.npz: dict[str, dict] = {}
+         self.ple: dict[str, int] = {}
++        self.routers: dict | None = None  # split packs: {"modes": [str], "default": str, "names": [str], "tensors": [[int]]}
+ 
+     def members(self, fname: str) -> dict:
+         if fname not in self.npz:
+@@ -175,14 +176,18 @@ class LamqIndex:
+             raise ValueError(f"{name}: invalid dims {dims}")
+         return self._add(name, self.file_id(fname), offset, gtype, dims, FLAG_SIGN_BITS if bits else 0)
+ 
+-    def raw_tensor(self, fname: str, name: str, offset: int, gtype, dims: Iterable[int]) -> int:
+-        """A byte range of a file without a header, read at run time."""
++    def raw_tensor(self, fname: str, name: str, offset: int, gtype, dims: Iterable[int], *, bits: bool = False) -> int:
++        """A byte range of a file, read at run time. bits: one sign bit per element, as in tensor()."""
+         dims = tuple(int(d) for d in dims)
+         if len(dims) > 4 or min(dims) < 1:
+             raise ValueError(f"{name}: invalid dims {dims}")
+-        if offset < 0 or offset + int(np.prod(dims, dtype=np.int64)) * GGML_TYPE_SIZES[gtype] > (self.pack_dir / fname).stat().st_size:
++        n = int(np.prod(dims, dtype=np.int64))
++        if bits and (gtype != gguf.GGMLQuantizationType.I8 or dims[0] % 8):
++            raise ValueError(f"{name}: sign bits need bytes and a multiple of 8 elements")
++        nbytes = n // 8 if bits else n * GGML_TYPE_SIZES[gtype]
++        if offset < 0 or offset + nbytes > (self.pack_dir / fname).stat().st_size:
+             raise ValueError(f"{name}: ends past the end of {fname}")
+-        return self._add(name, self.file_id(fname), offset, gtype, dims, FLAG_NO_LOAD)
++        return self._add(name, self.file_id(fname), offset, gtype, dims, FLAG_NO_LOAD | (FLAG_SIGN_BITS if bits else 0))
+ 
+     def inline_tensor(self, name: str, values: np.ndarray, dims: Iterable[int]) -> int:
+         """A small int32 tensor made by the converter."""
+@@ -241,6 +246,19 @@ class LamqIndex:
+             arr(f"lamq.part.{ref}", [p.get(ref, -1) for p in parts])
+         arr("lamq.part.group", [p.get("group", 0) for p in parts])
+ 
++        # split packs: the experts that are not resident, by part (see llama_lamq_store)
++        if any(p.get("cold") for p in parts):
++            arr("lamq.part.cold_file", [p.get("cold_file", -1) for p in parts])
++            arr("lamq.part.cold_count", [len(p.get("cold", ())) for p in parts])
++            cold = [c for p in parts for c in p.get("cold", ())]
++            arr("lamq.cold.expert", [c[0] for c in cold])
++            arr("lamq.cold.offset", [o for c in cold for o in c[1]], i64)
++        if self.routers:
++            writer.add_array("lamq.router.modes", self.routers["modes"])
++            writer.add_string("lamq.router.default", self.routers["default"])
++            writer.add_array("lamq.router.names", self.routers["names"])
++            arr("lamq.router.tensors", [t for mode in self.routers["tensors"] for t in mode])
++
+         # the PLE n-gram table of a Qwen4 pack: where each row is (bucket_ids, block_prefix), see llama_lamq_ple
+         for key, value in self.ple.items():
+             writer.add_int32(f"lamq.ple.{key}", value)
+@@ -528,10 +546,15 @@ class LamqQwen4Model(Qwen4ExpTextModel):
+ 
+         tensors: dict[str, Callable[[], Tensor]] = {}
+         source = {}
+-        for name, t in load_file(str(self.dir_model / "steering.safetensors")).items():
++        steering = load_file(str(self.dir_model / "steering.safetensors"))
++        # a split pack has its routers once per mode (split.routers.<mode>.layer_NN); the index says which to load
++        routers = self._dense is None and any(name.startswith("split.routers.") for name in steering)
++        for name, t in steering.items():
+             # adapters and row scales belong to packed weights (lamq.* keys); split.* is for split packs
+             if name.startswith(("lora.", "stage4_row_scale.", "split.")):
+                 continue
++            if routers and name.endswith(".mlp.gate.weight"):
++                continue
+             # the published packs call the convolutions convNd
+             source[name.replace(".convNd.", ".conv1d.")] = t
+         for name, t in (self._dense or {}).items():
+@@ -638,46 +661,99 @@ class LamqQwen4Model(Qwen4ExpTextModel):
+             refs["row_scale"] = idx.tensor(steering, f"stage4_row_scale.{layer}.{sub}", (m,))
+         idx.weight(self._gguf_name(f"{self.PREFIX}layers.{layer}.{sub}.weight"), WEIGHT_DENSE, [part], **refs)
+ 
+-    def _expert_parts(self, idx: LamqIndex, layer: int, side: str, rows: int, n: int, n_expert: int, formats: dict) -> list[dict]:
++    def _expert_parts(self, idx: LamqIndex, layer: int, side: str, rows: int, n: int, n_expert: int, formats: dict,
++                      cold: dict | None = None) -> list[dict]:
++        """The experts of one side, a part per format. cold: the "experts" entry of a split pack's layer meta; the
++        experts with hot_slot -1 are then records of its cold file and get no slot here."""
+         fname = f"layer_{layer:02d}_packed.safetensors"
+         fids = idx.read(fname, f"exp.{side}.fmt").astype(np.int64)
+-        slot = idx.read(fname, f"exp.{side}.slot").astype(np.int64)
++        slot = idx.read(fname, f"exp.{side}.{'slot' if cold is None else 'hot_slot'}").astype(np.int64)
+         if fids.shape != (n_expert,) or slot.shape != (n_expert,):
+             raise ValueError(f"LAMQ: {fname}: {side} expert maps do not have {n_expert} entries")
++        cold_file = cold["cold_file"] if cold is not None else None
++        cold_size = (idx.pack_dir / cold_file).stat().st_size if cold_file else 0
+         parts = []
+         for fid in np.unique(fids).tolist():
+             fmt = QWEN4_EXPERT_FORMATS.get(fid)
+             if fmt is None:
+                 raise NotImplementedError(f"LAMQ: {fname}: {side} experts of format id {fid} are not supported")
+             prefix = f"exp.{side}.{fmt}."
+-            eids = idx.read(fname, prefix + "eids").astype(np.int64)
+-            slots = len(eids)
+-            slot_of = np.where(fids == fid, slot, -1)
+             members = np.flatnonzero(fids == fid)
+-            if slot_of.max() >= slots or slot_of[members].min() < 0 or not np.array_equal(eids[slot_of[members]], members):
+-                raise ValueError(f"LAMQ: {fname}: {prefix}eids and the slot map disagree")
++            hot = members[slot[members] >= 0]
++            away = members[slot[members] < 0]
++            if cold is None and len(away):
++                raise ValueError(f"LAMQ: {fname}: {side} experts without a slot")
++            slots = len(hot)
++            slot_of = np.where((fids == fid) & (slot >= 0), slot, -1)
++            if slots:
++                eids = idx.read(fname, prefix + "eids").astype(np.int64)
++                if len(eids) != slots or slot_of.max() >= slots or not np.array_equal(eids[slot_of[hot]], hot):
++                    raise ValueError(f"LAMQ: {fname}: {prefix}eids and the slot map disagree")
++            records = [cold["cold_index"][str(e)] for e in away.tolist()]
++            for e, rec in zip(away.tolist(), records):
++                if rec[f"{side}_fmt"] != fmt:
++                    raise ValueError(f"LAMQ: {cold_file}: expert {e} is {rec[f'{side}_fmt']}, the map says {fmt}")
+             info = formats.get(fmt, {}) if isinstance(formats, dict) else {}
++
++            # (reference, member, dims of one slot, sign bits)
+             if fmt == "nvfp4r":
+-                part = {
+-                    "fmt": fmt,
+-                    "codes": idx.tensor(fname, prefix + "codes", (n // 2, rows, slots)),
+-                    "scales": idx.tensor(fname, prefix + "block_scales", (n // 16, rows, slots)),
+-                    "table": idx.tensor(fname, prefix + "outer", (slots,)),
+-                    "signs_in": idx.tensor(fname, prefix + "s_blk", (16, slots)),
+-                }
++                comps = [("codes", "codes", (n // 2, rows), False), ("scales", "block_scales", (n // 16, rows), False),
++                         ("table", "outer", (), False), ("signs_in", "s_blk", (16,), False)]
+             else:
+                 kind, k, g, log2_K = FORMATS[fmt]
+                 words = kind != KIND_LM or k == 5
+-                part = {
+-                    "fmt": fmt,
+-                    "codes": idx.tensor(fname, prefix + "codes", ((n * k + 31) // 32 if words else n * k // 8, rows, slots)),
+-                    "scales": idx.tensor(fname, prefix + "scales", (rows, slots)),
+-                    "table": self._table(idx, fname, prefix, fmt),
+-                }
++                comps = [("codes", "codes", ((n * k + 31) // 32 if words else n * k // 8, rows), False), ("scales", "scales", (rows,), False)]
+                 if side == "dn":
+-                    part["signs_in"] = idx.tensor(fname, prefix + "s_in_bits", (n, slots), bits=True)
+-                if info.get("out_rot", True) and idx.has(fname, prefix + "s_out_bits"):
+-                    part["signs_out"] = idx.tensor(fname, prefix + "s_out_bits", (rows, slots), bits=True)
++                    comps.append(("signs_in", "s_in_bits", (n,), True))
++                if slots:
++                    out_rot = info.get("out_rot", True) and idx.has(fname, prefix + "s_out_bits")
++                else:
++                    out_rot = any(c["side"] == side and c["name"] == "s_out_bits" for c in records[0]["parts"])
++                if out_rot:
++                    comps.append(("signs_out", "s_out_bits", (rows,), True))
++
++            part = {"fmt": fmt}
++            if slots:
++                for ref, member, dims, bits in comps:
++                    part[ref] = idx.tensor(fname, prefix + member, dims + (slots,), bits=bits)
++            if fmt != "nvfp4r":
++                lut_key = info.get("lut_key")
++                if lut_key and idx.has(fname, lut_key):
++                    kind, k, g, log2_K = FORMATS[fmt]
++                    part["table"] = idx.tensor(fname, lut_key, (g, 1 << log2_K))
++                else:
++                    part["table"] = self._table(idx, fname, prefix, fmt)
++
++            # the records of the cold file: the parts of both sides follow each other
++            entries = []
++            for e, rec in zip(away.tolist(), records):
++                at, where = int(rec["offset"]), {}
++                for c in rec["parts"]:
++                    if c["side"] == side:
++                        where[c["name"]] = (at, c)
++                    at += int(c["nbytes"])
++                if at - int(rec["offset"]) != int(rec["nbytes"]) or at > cold_size:
++                    raise ValueError(f"LAMQ: {cold_file}: the record of expert {e} does not fit")
++                if set(where) != {member for _, member, _, _ in comps}:
++                    raise ValueError(f"LAMQ: {cold_file}: expert {e} has {side} parts {sorted(where)}, expected {[c[1] for c in comps]}")
++                offsets = {}
++                for ref, member, dims, bits in comps:
++                    off, c = where[member]
++                    gtype = GGML_TYPES[np.dtype(c["dtype"]).str.replace("=", "<")]
++                    n_el = int(np.prod(dims, dtype=np.int64))
++                    if int(c["nbytes"]) != (n_el // 8 if bits else n_el * GGML_TYPE_SIZES[gtype]):
++                        raise ValueError(f"LAMQ: {cold_file}: expert {e} {side} {member} has {c['nbytes']} bytes")
++                    if ref not in part:
++                        # a format without resident experts: its tensors are described by the first record
++                        part[ref] = idx.raw_tensor(cold_file, f"layer_{layer:02d}_cold.{prefix}{member}", off, gtype, dims + (1,), bits=bits)
++                    tid = part[ref]
++                    if idx.tensors[tid][3] != int(gtype) or bool(idx.tensors[tid][5] & FLAG_SIGN_BITS) != bits:
++                        raise ValueError(f"LAMQ: {cold_file}: expert {e} {side} {member} is {c['dtype']}, not as the resident experts")
++                    offsets[ref] = off
++                entries.append((e, [offsets.get(ref, -1) for ref in ("codes", "scales", "table", "signs_in", "signs_out")]))
++            if entries:
++                part["cold"] = entries
++                part["cold_file"] = idx.file_id(cold_file)
+             part["slot_map"] = idx.inline_tensor(f"layer_{layer:02d}_packed.exp.{side}.{fmt}.slots", slot_of, (1, n_expert))
+             parts.append(part)
+         return parts
+@@ -769,9 +845,8 @@ class LamqQwen4Model(Qwen4ExpTextModel):
+         hp = self.hparams
+         manifest = json.loads((d / "manifest.json").read_text()) if (d / "manifest.json").is_file() else {}
+         pack_format = manifest.get("format", "")
+-        if pack_format == "qwen4-packed-1-split":
+-            raise NotImplementedError("LAMQ: Qwen4 split packs are not supported")
+-        if pack_format != "qwen4-packed-1":
++        split = pack_format == "qwen4-packed-1-split"
++        if pack_format != "qwen4-packed-1" and not split:
+             raise NotImplementedError(f"LAMQ: unsupported pack format {pack_format!r}")
+ 
+         idx = LamqIndex(d, pack_format)
+@@ -820,12 +895,37 @@ class LamqQwen4Model(Qwen4ExpTextModel):
+             if (int(em["num_experts"]), int(em["hidden_size"]), int(em["intermediate_size"])) != (n_expert, hidden, inter):
+                 raise ValueError(f"LAMQ: layer {i}: the experts do not match the config")
+             fname = f"layer_{i:02d}_packed.safetensors"
+-            parts = self._expert_parts(idx, i, "gu", 2 * inter, hidden, n_expert, em["gu_formats"])
++            cold = em if split else None
++            if split and not (em.get("cold_file") and isinstance(em.get("cold_index"), dict)):
++                raise ValueError(f"LAMQ: layer {i}: a split pack without a cold file")
++            parts = self._expert_parts(idx, i, "gu", 2 * inter, hidden, n_expert, em["gu_formats"], cold)
+             idx.weight(self.format_tensor_name(gguf.MODEL_TENSOR.FFN_GATE_UP_EXP, i), WEIGHT_EXPERTS, parts,
+                        signs_in=idx.tensor(fname, "exp.gu.s_in", (hidden,)))
+-            parts = self._expert_parts(idx, i, "dn", hidden, inter, n_expert, em["dn_formats"])
++            parts = self._expert_parts(idx, i, "dn", hidden, inter, n_expert, em["dn_formats"], cold)
+             idx.weight(self.format_tensor_name(gguf.MODEL_TENSOR.FFN_DOWN_EXP, i), WEIGHT_EXPERTS, parts)
+ 
++        if split:
++            # the routers of each mode, in place of mlp.gate.weight (LAMQ SplitRouters)
++            fname, pre, n_layer = "steering.safetensors", "split.routers.", hp["num_hidden_layers"]
++            found = {m[len(pre):].rsplit(".layer_", 1)[0] for m in idx.members(fname) if m.startswith(pre)}
++            modes = [m for m in manifest.get("router_modes", []) if m in found]
++            modes += sorted(found.difference(modes))
++            if modes:
++                tensors = []
++                for mode in modes:
++                    row = []
++                    for i in range(n_layer):
++                        member = f"{pre}{mode}.layer_{i:02d}"
++                        if not idx.has(fname, member):
++                            raise ValueError(f"LAMQ: router mode {mode} has no layer {i}")
++                        row.append(idx.tensor(fname, member, (hidden, n_expert)))
++                    tensors.append(row)
++                default = manifest.get("default_router_mode", modes[0])
++                if default not in modes:
++                    raise ValueError(f"LAMQ: default router mode {default!r} is not in the pack")
++                idx.routers = {"modes": modes, "default": default, "tensors": tensors,
++                               "names": [self._gguf_name(f"{self.PREFIX}layers.{i}.mlp.gate.weight") for i in range(n_layer)]}
++
+         logger.info(f"LAMQ: {len(idx.weights)} packed weights, {len(idx.tensors)} tensors in {len(idx.files)} files")
+         return idx
+ 
+diff --git a/include/llama.h b/include/llama.h
+index b4a6ee6..ebf0a86 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -358,6 +358,11 @@ extern "C" {
+         // override key-value pairs of the model meta data
+         const struct llama_model_kv_override * kv_overrides;
+ 
++        // LAMQ split packs: the size in MiB of the device cache for the experts that are read from the pack on
++        // demand (negative: the default, 1024), and the router mode (NULL: the pack's default)
++        int32_t      lamq_cache_mib;
++        const char * lamq_router_mode;
++
+         // Keep the booleans together to avoid misalignment during copy-by-value.
+         bool vocab_only;      // only load the vocabulary, no weights
+         bool check_tensors;   // validate model tensor data
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index ed05e9f..9cc16f5 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -23,6 +23,7 @@ set(LLAMA_CORE_SOURCES
+     llama-io.cpp
+     llama-kv-cache.cpp
+     llama-lamq.cpp
++    llama-lamq-store.cpp
+     llama-kv-cache-iswa.cpp
+     llama-kv-cache-dsa.cpp
+     llama-kv-cache-dsa-iswa.cpp
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index ae7d083..ce2e117 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -10,6 +10,7 @@
+ #include "llama-mmap.h"
+ #include "llama-model.h"
+ #include "llama-moe-cache.h"
++#include "llama-lamq-store.h"
+ #include "llama-ext.h"
+ #include "llama-sampler.h"
+ #include "llama.h"
+@@ -320,6 +321,16 @@ llama_context::llama_context(
+ 
+     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
+ 
++    if (model.lamq.store) {
++        // a LAMQ split pack: the experts one ubatch selects in a layer have to fit the store's cache slots together
++        const int64_t most = model.lamq.store->max_experts() / std::max<int64_t>(hparams.n_expert_used_max(), 1);
++        if (most < (int64_t) cparams.n_ubatch) {
++            LLAMA_LOG_WARN("%s: n_ubatch %u -> %" PRId64 ": the LAMQ expert cache holds the experts of that many tokens (--lamq-cache-mib)\n",
++                    __func__, cparams.n_ubatch, std::max<int64_t>(most, 1));
++            cparams.n_ubatch = (uint32_t) std::max<int64_t>(most, 1);
++        }
++    }
++
+     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
+     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
+             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
+@@ -630,6 +641,10 @@ llama_context::~llama_context() {
+     // the MoE cache reads its counters from the devices
+     moe_cache.reset();
+ 
++    if (model.lamq.store) {
++        LLAMA_LOG_INFO("%s\n", model.lamq.store->stats_line().c_str());
++    }
++
+     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
+     if (!model.no_alloc() && !opt_ctx) {
+         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+@@ -3206,6 +3221,11 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+         return true;
+     }
+ 
++    // the lookups of a LAMQ split pack's expert store
++    if (lctx->model.lamq.store && lctx->model.lamq.store->copy(backend, src, dst, graph)) {
++        return true;
++    }
++
+     auto & st = lctx->copy_experts;
+ 
+     // the ids must be computed before the split starts, so only the first node of the split is considered
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index a8bdd13..63e946c 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1813,6 +1813,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+     pooling_type     (cparams.pooling_type),
+     rope_type        (hparams.rope_type),
+     sched            (params.sched),
++    lamq_lookups     { params.sched, {} },
+     backend_cpu      (params.backend_cpu),
+     cvec             (params.cvec),
+     loras            (params.loras),
+@@ -2019,7 +2020,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+                 throw std::runtime_error(format("LoRA adapters on LAMQ packed experts are not supported (%s)", w->name));
+             }
+         }
+-        return llama_lamq_build_mm_id(ctx0, *lq, cur, ids);
++        return llama_lamq_build_mm_id(ctx0, *lq, cur, ids, &lamq_lookups);
+     }
+ 
+     ggml_tensor * w_s = get_weight_scale(w);
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 325e2a8..3f2161c 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -4,6 +4,7 @@
+ #include "llama-batch.h"
+ #include "llama-hparams.h"
+ #include "llama-adapter.h"
++#include "llama-lamq.h"
+ 
+ #include <cstdint>
+ #include <cstdlib>
+@@ -1183,6 +1184,9 @@ struct llm_graph_context {
+ 
+     ggml_backend_sched_t sched;
+ 
++    // the expert store lookups of a LAMQ split pack in this graph (see llama_lamq_build_mm_id)
++    mutable llama_lamq_lookups lamq_lookups;
++
+     ggml_backend_t backend_cpu; // TODO: needed by build_attn_mha, figure out a way to remove?
+ 
+     const llama_adapter_cvec     * cvec;
+diff --git a/src/llama-lamq-store.cpp b/src/llama-lamq-store.cpp
+new file mode 100644
+index 0000000..d3dbaaf
+--- /dev/null
++++ b/src/llama-lamq-store.cpp
+@@ -0,0 +1,478 @@
++#include "llama-lamq-store.h"
++
++#include "llama-impl.h"
++
++#include <algorithm>
++#include <cerrno>
++#include <cinttypes>
++#include <climits>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <stdexcept>
++
++#include <fcntl.h>
++#include <unistd.h>
++
++namespace {
++
++constexpr int64_t k_align = 4096;
++
++// codes, scales, table, signs_in, signs_out
++enum { C_CODES = 0, C_SCALES = 1, C_TABLE = 2, C_SIGNS_IN = 3, C_SIGNS_OUT = 4, C_COUNT = 5 };
++
++struct slab_state : llama_lamq_store::slab {
++    std::vector<int32_t>  cold_of;     // [n_expert]: index in cold, -1 for the others
++    std::vector<int32_t>  slot_expert; // [n_cache]: the expert in a cache slot, -1 if empty
++    std::vector<uint64_t> slot_tick;   // [n_cache]: the lookup that used it last
++    bool no_evict = false;             // every cold expert has its own cache slot
++
++    explicit slab_state(llama_lamq_store::slab && s) : llama_lamq_store::slab(std::move(s)) {}
++};
++
++struct layer_state;
++
++struct layer_state {
++    llama_lamq_store::impl * store = nullptr;
++    int32_t      id = -1;
++    std::string  path;
++    int          fd = -1;
++    int64_t      n_expert = 0;
++    ggml_tensor * identity = nullptr; // host i32 [1, n_expert]: 0, 1, ...
++    uint64_t     evictions = 0;
++    std::vector<slab_state> slabs;
++};
++
++} // namespace
++
++struct llama_lamq_store::impl {
++    bool direct_io;
++    bool no_alloc;
++    bool finished = false;
++
++    std::vector<std::unique_ptr<layer_state>> layers;
++
++    ggml_context_ptr        ctx;
++    ggml_backend_buffer_ptr buf;
++
++    mutable std::mutex mutex;
++    stats    st;
++    uint64_t tick = 0;
++
++    // staging: one expert of one slab at a time
++    uint8_t * stage      = nullptr;
++    size_t    stage_size = 0;
++    std::vector<uint8_t>  expand;
++    std::vector<int32_t>  ids;
++    std::vector<int32_t>  uniq;
++    std::vector<int32_t>  need;
++
++    impl(bool direct_io, bool no_alloc) : direct_io(direct_io), no_alloc(no_alloc) {}
++
++    ~impl() {
++        for (auto & l : layers) {
++            if (l->fd >= 0) {
++                close(l->fd);
++            }
++        }
++        free(stage);
++    }
++
++    uint8_t * staging(size_t size) {
++        if (size > stage_size) {
++            free(stage);
++            stage = nullptr;
++            const size_t want = (size + k_align - 1) / k_align * k_align;
++            if (posix_memalign((void **) &stage, k_align, want) != 0) {
++                GGML_ABORT("lamq store: cannot allocate %zu bytes", want);
++            }
++            stage_size = want;
++        }
++        return stage;
++    }
++
++    // the bytes [lo, hi) of the layer's cold file; returns where lo is in the staging buffer
++    const uint8_t * read(layer_state & l, int64_t lo, int64_t hi) {
++        const int64_t a_lo = lo / k_align * k_align;
++        const int64_t a_hi = (hi + k_align - 1) / k_align * k_align;
++        uint8_t * dst = staging((size_t) (a_hi - a_lo));
++        const int64_t t0 = ggml_time_us();
++        int64_t done = 0;
++        while (done < hi - a_lo) {
++            const ssize_t r = pread(l.fd, dst + done, (size_t) (a_hi - a_lo - done), (off_t) (a_lo + done));
++            if (r < 0 && errno == EINTR) {
++                continue;
++            }
++            if (r <= 0) {
++                GGML_ABORT("lamq store: cannot read %" PRId64 " bytes at %" PRId64 " of %s: %s", hi - lo, lo, l.path.c_str(),
++                        r < 0 ? strerror(errno) : "the file ends there");
++            }
++            done += r;
++        }
++        st.read_s     += (ggml_time_us() - t0) * 1e-6;
++        st.bytes_read += (uint64_t) (hi - lo);
++        return dst + (lo - a_lo);
++    }
++
++    // expert `c` of slab `s` into slot `slot` of its tensors
++    void fetch(layer_state & l, slab_state & s, const cold_expert & c, int32_t slot) {
++        int64_t lo = INT64_MAX, hi = 0;
++        for (int k = 0; k < C_COUNT; ++k) {
++            if (c.offset[k] >= 0) {
++                lo = std::min(lo, c.offset[k]);
++                hi = std::max(hi, c.offset[k] + s.comp[k].file_bytes);
++            }
++        }
++        const uint8_t * data = read(l, lo, hi);
++
++        const int64_t t0 = ggml_time_us();
++        if (s.dense) {
++            // nvfp4r: the floats of LAMQ's decode_nvfp4
++            float outer;
++            memcpy(&outer, data + (c.offset[C_TABLE] - lo), sizeof(outer));
++            const size_t n_bytes = (size_t) (s.n * s.m) * sizeof(float);
++            expand.resize(n_bytes);
++            llama_lamq_nvfp4r_decode(data + (c.offset[C_CODES] - lo), data + (c.offset[C_SCALES] - lo), outer, s.n, s.m, (float *) expand.data());
++            ggml_backend_tensor_set(s.dense, expand.data(), (size_t) slot * n_bytes, n_bytes);
++        }
++        for (int k = 0; k < C_COUNT; ++k) {
++            const component & comp = s.comp[k];
++            if (comp.tensor == nullptr || c.offset[k] < 0) {
++                continue;
++            }
++            const uint8_t * src = data + (c.offset[k] - lo);
++            if (comp.sign_bits) {
++                const size_t n = (size_t) comp.file_bytes * 8;
++                expand.resize(n);
++                for (size_t i = 0; i < n; ++i) {
++                    expand[i] = (uint8_t) (int8_t) ((src[i / 8] >> (i % 8)) & 1 ? 1 : -1);
++                }
++                ggml_backend_tensor_set(comp.tensor, expand.data(), (size_t) slot * n, n);
++            } else {
++                ggml_backend_tensor_set(comp.tensor, src, (size_t) slot * (size_t) comp.file_bytes, (size_t) comp.file_bytes);
++            }
++        }
++        st.upload_s += (ggml_time_us() - t0) * 1e-6;
++    }
++
++    // make the experts sel[0..n) resident in every slab of the layer
++    void lookup(layer_state & l, const int32_t * sel, size_t n) {
++        std::lock_guard<std::mutex> lock(mutex);
++
++        uniq.assign(sel, sel + n);
++        std::sort(uniq.begin(), uniq.end());
++        uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
++        if (!uniq.empty() && (uniq.front() < 0 || uniq.back() >= l.n_expert)) {
++            GGML_ABORT("lamq store: layer %d: expert %d selected, the layer has %" PRId64, l.id, uniq.front() < 0 ? uniq.front() : uniq.back(), l.n_expert);
++        }
++
++        st.lookups++;
++        tick++;
++
++        for (slab_state & s : l.slabs) {
++            need.clear();
++            for (int32_t e : uniq) {
++                const int32_t ic = s.cold_of[e];
++                if (ic < 0) {
++                    if (s.map[e] >= 0) {
++                        st.calls++;
++                        st.hot_hits++;
++                    }
++                    continue; // hot, or an expert of another format
++                }
++                st.calls++;
++                if (s.map[e] >= 0) {
++                    st.cache_hits++;
++                    s.slot_tick[s.map[e] - s.n_hot] = tick;
++                } else {
++                    need.push_back(ic);
++                }
++            }
++            if (need.empty()) {
++                continue;
++            }
++            // in file order
++            std::sort(need.begin(), need.end(), [&](int32_t a, int32_t b) {
++                return s.cold[a].offset[C_CODES] < s.cold[b].offset[C_CODES];
++            });
++            for (int32_t ic : need) {
++                // an empty slot, else the least recently used one that this lookup does not read
++                int32_t slot = -1;
++                for (int32_t i = 0; i < s.n_cache; ++i) {
++                    if (s.slot_expert[i] < 0) {
++                        slot = i;
++                        break;
++                    }
++                    if (s.slot_tick[i] != tick && (slot < 0 || s.slot_tick[i] < s.slot_tick[slot])) {
++                        slot = i;
++                    }
++                }
++                if (slot < 0) {
++                    GGML_ABORT("lamq store: %s has %d cache slots, one batch selects more of its experts "
++                            "(raise --lamq-cache-mib or lower the batch size)", s.name.c_str(), s.n_cache);
++                }
++                if (s.slot_expert[slot] >= 0) {
++                    s.map[s.slot_expert[slot]] = -1;
++                    st.evictions++;
++                    l.evictions++;
++                }
++                fetch(l, s, s.cold[ic], s.n_hot + slot);
++                s.slot_expert[slot]      = s.cold[ic].expert;
++                s.slot_tick[slot]        = tick;
++                s.map[s.cold[ic].expert] = s.n_hot + slot;
++                st.misses++;
++            }
++
++            ggml_backend_tensor_set(s.slot_map, s.map.data(), 0, s.map.size() * sizeof(int32_t));
++            if (s.slot_map0) {
++                ids.resize(s.map.size());
++                for (size_t e = 0; e < s.map.size(); ++e) {
++                    ids[e] = std::max(s.map[e], 0);
++                }
++                ggml_backend_tensor_set(s.slot_map0, ids.data(), 0, ids.size() * sizeof(int32_t));
++            }
++        }
++    }
++};
++
++llama_lamq_store::llama_lamq_store(bool direct_io, bool no_alloc) : pimpl(std::make_unique<impl>(direct_io, no_alloc)) {}
++
++llama_lamq_store::~llama_lamq_store() = default;
++
++int32_t llama_lamq_store::add_layer(const std::string & path, int64_t n_expert) {
++    GGML_ASSERT(!pimpl->finished);
++    for (auto & l : pimpl->layers) {
++        if (l->path == path) {
++            if (l->n_expert != n_expert) {
++                throw std::runtime_error(format("lamq store: %s is read by weights of %" PRId64 " and of %" PRId64 " experts", path.c_str(), l->n_expert, n_expert));
++            }
++            return l->id;
++        }
++    }
++    auto l = std::make_unique<layer_state>();
++    l->store    = pimpl.get();
++    l->id       = (int32_t) pimpl->layers.size();
++    l->path     = path;
++    l->n_expert = n_expert;
++    pimpl->layers.push_back(std::move(l));
++    return pimpl->layers.back()->id;
++}
++
++void llama_lamq_store::add_slab(int32_t layer, slab && s) {
++    GGML_ASSERT(!pimpl->finished && layer >= 0 && layer < (int32_t) pimpl->layers.size());
++    layer_state & l = *pimpl->layers[layer];
++
++    slab_state ss(std::move(s));
++    GGML_ASSERT((int64_t) ss.map.size() == l.n_expert && ss.slot_map != nullptr && ss.n_cache >= 0);
++    ss.cold_of.assign(l.n_expert, -1);
++    for (size_t i = 0; i < ss.cold.size(); ++i) {
++        const int32_t e = ss.cold[i].expert;
++        if (e < 0 || e >= l.n_expert || ss.cold_of[e] >= 0 || ss.map[e] >= 0) {
++            throw std::runtime_error(format("lamq store: %s: cold expert %d is out of range, listed twice or also resident", ss.name.c_str(), e));
++        }
++        ss.cold_of[e] = (int32_t) i;
++    }
++    ss.slot_expert.assign(ss.n_cache, -1);
++    ss.slot_tick.assign(ss.n_cache, 0);
++    ss.no_evict = ss.n_cache >= (int32_t) ss.cold.size();
++    l.slabs.push_back(std::move(ss));
++}
++
++void llama_lamq_store::finish() {
++    GGML_ASSERT(!pimpl->finished);
++    pimpl->finished = true;
++    if (pimpl->layers.empty()) {
++        return;
++    }
++
++    // the lookup tensors: host weights, so that the scheduler copies them to the device through the copy callback
++    ggml_init_params params = {
++        /*.mem_size   =*/ ggml_tensor_overhead() * pimpl->layers.size(),
++        /*.mem_buffer =*/ NULL,
++        /*.no_alloc   =*/ true,
++    };
++    pimpl->ctx.reset(ggml_init(params));
++    GGML_ASSERT(pimpl->ctx);
++    for (auto & l : pimpl->layers) {
++        l->identity = ggml_new_tensor_2d(pimpl->ctx.get(), GGML_TYPE_I32, 1, l->n_expert);
++        ggml_format_name(l->identity, "lamq.store.%d", l->id);
++    }
++    pimpl->buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(pimpl->ctx.get(), ggml_backend_cpu_buffer_type()));
++    if (!pimpl->buf) {
++        throw std::runtime_error("lamq store: unable to allocate the lookup tensors");
++    }
++    ggml_backend_buffer_set_usage(pimpl->buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++    for (auto & l : pimpl->layers) {
++        int32_t * v = (int32_t *) l->identity->data;
++        for (int64_t e = 0; e < l->n_expert; ++e) {
++            v[e] = (int32_t) e;
++        }
++    }
++
++    if (pimpl->no_alloc) {
++        return;
++    }
++    for (auto & l : pimpl->layers) {
++        int flags = O_RDONLY;
++#ifdef O_CLOEXEC
++        flags |= O_CLOEXEC;
++#endif
++#ifdef O_DIRECT
++        if (pimpl->direct_io) {
++            flags |= O_DIRECT;
++        }
++#endif
++        l->fd = open(l->path.c_str(), flags);
++        if (l->fd < 0) {
++            throw std::runtime_error(format("lamq store: cannot open %s%s: %s", l->path.c_str(), pimpl->direct_io ? " with O_DIRECT" : "", strerror(errno)));
++        }
++    }
++}
++
++static void lamq_store_custom(ggml_tensor * dst, const ggml_tensor * a, int ith, int nth, void * userdata) {
++    GGML_UNUSED(nth);
++    if (ith != 0) {
++        return;
++    }
++    layer_state * l = (layer_state *) userdata;
++    GGML_ASSERT(a->type == GGML_TYPE_I32 && ggml_is_contiguous(a) && ggml_nbytes(dst) == ggml_nbytes(a));
++    l->store->lookup(*l, (const int32_t *) a->data, (size_t) ggml_nelements(a));
++    memcpy(dst->data, a->data, ggml_nbytes(a));
++}
++
++ggml_tensor * llama_lamq_store::build_lookup(ggml_context * ctx, llama_lamq_lookups & lookups, int32_t layer, ggml_tensor * ids) {
++    GGML_ASSERT(pimpl->finished && layer >= 0 && layer < (int32_t) pimpl->layers.size());
++    const auto key = std::make_pair((const ggml_tensor *) ids, layer);
++    for (const auto & m : lookups.made) {
++        if (m.first == key) {
++            return m.second;
++        }
++    }
++    layer_state & l = *pimpl->layers[layer];
++    GGML_ASSERT(!l.slabs.empty() && ids->type == GGML_TYPE_I32);
++
++    ggml_tensor * flat = ggml_reshape_1d(ctx, ggml_is_contiguous(ids) ? ids : ggml_cont(ctx, ids), ggml_nelements(ids));
++
++    ggml_backend_buffer_t slab_buf = l.slabs[0].slot_map->buffer;
++    ggml_tensor * res;
++    if (slab_buf == nullptr || ggml_backend_buffer_is_host(slab_buf)) {
++        // the slabs are in host memory: the CPU runs the lookup itself
++        res = ggml_map_custom1(ctx, flat, lamq_store_custom, 1, &l);
++    } else {
++        // the scheduler copies the identity to the slabs' device for this node, which starts a split and calls copy()
++        GGML_ASSERT(lookups.sched != nullptr);
++        ggml_backend_t backend = nullptr;
++        for (int i = 0; i < ggml_backend_sched_get_n_backends(lookups.sched) && backend == nullptr; ++i) {
++            ggml_backend_t b = ggml_backend_sched_get_backend(lookups.sched, i);
++            if (ggml_backend_supports_buft(b, ggml_backend_buffer_get_type(slab_buf))) {
++                backend = b;
++            }
++        }
++        if (backend == nullptr) {
++            throw std::runtime_error(format("lamq store: no backend of the context reads the %s buffer of the expert slabs", ggml_backend_buffer_name(slab_buf)));
++        }
++        res = ggml_get_rows(ctx, l.identity, flat); // [1, n]
++        ggml_format_name(res, "lamq_store_get-%d", layer);
++        ggml_backend_sched_set_tensor_backend(lookups.sched, res, backend);
++        res = ggml_reshape_1d(ctx, res, ggml_nelements(flat));
++    }
++    ggml_format_name(res, "lamq_store_lookup-%d", layer);
++    lookups.made.emplace_back(key, res);
++    return res;
++}
++
++bool llama_lamq_store::copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
++    layer_state * l = nullptr;
++    for (auto & cand : pimpl->layers) {
++        if (cand->identity == src) {
++            l = cand.get();
++            break;
++        }
++    }
++    if (l == nullptr) {
++        return false;
++    }
++
++    // the lookup of this split
++    const int n_nodes = ggml_graph_n_nodes(graph);
++    const ggml_tensor * lookup = nullptr;
++    for (int i = 0; i < n_nodes && lookup == nullptr; ++i) {
++        const ggml_tensor * node = ggml_graph_node(graph, i);
++        if (node->op == GGML_OP_GET_ROWS && node->src[0] == dst) {
++            lookup = node;
++        }
++    }
++    GGML_ASSERT(lookup != nullptr);
++
++    // the ids are computed in an earlier split: the lookup reads a host weight, which starts a split
++    const ggml_tensor * sel = lookup->src[1];
++    for (int i = 0; i < n_nodes; ++i) {
++        const ggml_tensor * node = ggml_graph_node(graph, i);
++        if (node == sel || node == sel->view_src) {
++            GGML_ABORT("lamq store: the experts of layer %d are selected in the same split as their lookup", l->id);
++        }
++    }
++    GGML_ASSERT(sel->type == GGML_TYPE_I32 && ggml_is_contiguous(sel));
++
++    std::vector<int32_t> ids((size_t) ggml_nelements(sel));
++    ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
++    ggml_backend_synchronize(backend);
++
++    pimpl->lookup(*l, ids.data(), ids.size());
++
++    // as llama_moe_cache: the next copy synchronizes the backend before this tensor is written again
++    ggml_backend_tensor_set_async(backend, dst, l->identity->data, 0, ggml_nbytes(l->identity));
++
++    return true;
++}
++
++bool llama_lamq_store::sched_copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * store) {
++    return ((llama_lamq_store *) store)->copy(backend, src, dst, graph);
++}
++
++int64_t llama_lamq_store::max_experts() const {
++    int64_t res = INT64_MAX;
++    for (const auto & l : pimpl->layers) {
++        for (const slab_state & s : l->slabs) {
++            if (!s.no_evict) {
++                res = std::min<int64_t>(res, s.n_cache);
++            }
++        }
++    }
++    return res;
++}
++
++llama_lamq_store::stats llama_lamq_store::get_stats() const {
++    std::lock_guard<std::mutex> lock(pimpl->mutex);
++    return pimpl->st;
++}
++
++std::string llama_lamq_store::stats_line() const {
++    const stats st = get_stats();
++    size_t n_evicting = 0;
++    for (const auto & l : pimpl->layers) {
++        n_evicting += l->evictions > 0;
++    }
++    return format("lamq store: lookups = %" PRIu64 ", calls = %" PRIu64 ", hot hits = %" PRIu64 ", cache hits = %" PRIu64 ", misses = %" PRIu64
++            ", evictions = %" PRIu64 " in %zu of %zu layers, read = %.2f MiB in %.3f s, uploads %.3f s",
++            st.lookups, st.calls, st.hot_hits, st.cache_hits, st.misses, st.evictions, n_evicting, pimpl->layers.size(),
++            st.bytes_read / 1024.0 / 1024.0, st.read_s, st.upload_s);
++}
++
++size_t llama_lamq_store::n_slabs() const {
++    size_t n = 0;
++    for (const auto & l : pimpl->layers) {
++        n += l->slabs.size();
++    }
++    return n;
++}
++
++size_t llama_lamq_store::n_cold() const {
++    size_t n = 0;
++    for (const auto & l : pimpl->layers) {
++        for (const slab_state & s : l->slabs) {
++            n += s.cold.size();
++        }
++    }
++    return n;
++}
+diff --git a/src/llama-lamq-store.h b/src/llama-lamq-store.h
+new file mode 100644
+index 0000000..d8969eb
+--- /dev/null
++++ b/src/llama-lamq-store.h
+@@ -0,0 +1,105 @@
++#pragma once
++
++#include "llama-lamq.h"
++
++#include "ggml-backend.h"
++
++#include <cstdint>
++#include <memory>
++#include <string>
++#include <vector>
++
++// The expert store of a LAMQ split pack.
++//
++// A split pack keeps part of each layer's experts resident ("hot") and the rest as records of a file,
++// layer_NN_cold.bin. The store gives every slab (the experts of one layer, side and format) cache slots after its
++// hot slots and reads a cold expert into one of them when the router selects it, as llama_moe_cache does for
++// host-resident experts:
++//
++//   - A layer's lookup sits between the router's top-k and the expert matmuls. It passes the selected ids on
++//     unchanged; before the matmuls read them, the store has made every selected expert resident and has written
++//     the slabs' slot maps (expert -> slot, -1 if not resident).
++//   - Slabs on a device: the lookup is a get_rows on a host tensor (the identity), so the scheduler starts a
++//     split there and calls the copy callback, which reads the ids back from the device (llama_lamq_store::copy).
++//     Slabs in host memory: the lookup is a custom op on the CPU.
++//   - A miss is one pread of the expert's bytes for that slab from the cold file and one upload per tensor. No
++//     more than one expert is in host memory at a time. LLAMA_LAMQ_DIRECT_IO=1 reads with O_DIRECT; otherwise the
++//     page cache is the tier between the device cache and the disk.
++//   - Each slab evicts its least recently used expert. The experts of the lookup that is being served are never
++//     evicted, so one lookup cannot select more cold experts of a slab than the slab has cache slots:
++//     max_experts() is the number of distinct experts a lookup may select, and llama_context limits n_ubatch to
++//     max_experts() / n_expert_used tokens.
++//   - The cache is sized at load: --lamq-cache-mib (default 1024) is shared among the slabs in proportion to
++//     their cold experts, and a slab never gets fewer slots than one token selects. LLAMA_LAMQ_CACHE_SLOTS=N
++//     gives every slab N cache slots instead (tests).
++//   - The memory-fit pass of llama.cpp loads a model without data and sees no bytes for packed tensors or slabs:
++//     run a split pack with an explicit -ngl.
++class llama_lamq_store {
++public:
++    struct stats {
++        uint64_t lookups    = 0; // layer lookups
++        uint64_t calls      = 0; // experts looked up, counted once per lookup and side (gate/up, down)
++        uint64_t hot_hits   = 0;
++        uint64_t cache_hits = 0;
++        uint64_t misses     = 0; // hot_hits + cache_hits + misses == calls
++        uint64_t evictions  = 0;
++        uint64_t bytes_read = 0;
++        double   read_s     = 0.0;
++        double   upload_s   = 0.0;
++    };
++
++    // one tensor of a slab, with a slot as its last dimension
++    struct component {
++        ggml_tensor * tensor = nullptr; // nullptr: the slab has none (or, for nvfp4r, it is decoded into `dense`)
++        int64_t file_bytes   = 0;       // of one expert in the cold file
++        bool    sign_bits    = false;   // the file has one bit per element, the tensor +-1 bytes
++    };
++
++    struct cold_expert {
++        int32_t expert = -1;
++        int64_t offset[5] = { -1, -1, -1, -1, -1 };
++    };
++
++    struct slab {
++        std::string name;
++        component   comp[5];              // codes, scales, table, signs_in, signs_out (llama_lamq_index::part::slab_ref)
++        ggml_tensor * dense     = nullptr; // nvfp4r: [n, m, slots] floats, decoded from codes, scales and table
++        ggml_tensor * slot_map  = nullptr; // i32 [1, n_expert], on the slab's device
++        ggml_tensor * slot_map0 = nullptr; // the same with 0 in place of -1 (dense parts)
++        int64_t n = 0, m = 0;             // nvfp4r: the matrix of one expert
++        int32_t n_hot   = 0;
++        int32_t n_cache = 0;
++        std::vector<int32_t>     map;     // [n_expert]: the slot maps as loaded (hot experts)
++        std::vector<cold_expert> cold;
++    };
++
++    llama_lamq_store(bool direct_io, bool no_alloc);
++    ~llama_lamq_store();
++
++    // building (llama_lamq_index::load_tensors): the layer that reads `path`, then its slabs
++    int32_t add_layer(const std::string & path, int64_t n_expert);
++    void    add_slab(int32_t layer, slab && s);
++    // after the last slab: opens the files and makes the lookup tensors
++    void    finish();
++
++    // the selected experts ids, contiguous, after the store has made them resident: i32 [n_ids * n_tokens]
++    ggml_tensor * build_lookup(ggml_context * ctx, llama_lamq_lookups & lookups, int32_t layer, ggml_tensor * ids);
++
++    // ggml_backend_sched copy callback: returns false if src is not a lookup tensor of the store
++    bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph);
++    static bool sched_copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * store);
++
++    // the most distinct experts one lookup may select (INT64_MAX: any number)
++    int64_t max_experts() const;
++
++    stats  get_stats() const;
++    // one line: "lamq store: lookups = ..."
++    std::string stats_line() const;
++    size_t n_slabs() const;
++    size_t n_cold() const;
++
++    struct impl;
++
++private:
++    std::unique_ptr<impl> pimpl;
++};
+diff --git a/src/llama-lamq.cpp b/src/llama-lamq.cpp
+index 9738382..fc26f4e 100644
+--- a/src/llama-lamq.cpp
++++ b/src/llama-lamq.cpp
+@@ -1,4 +1,5 @@
+ #include "llama-lamq.h"
++#include "llama-lamq-store.h"
+ 
+ #include "llama-impl.h"
+ 
+@@ -91,7 +92,8 @@ ggml_tensor * llama_lamq_build_mm_id(
+         ggml_context * ctx,
+         const llama_lamq_weight & w,
+         ggml_tensor * cur,
+-        ggml_tensor * ids) {
++        ggml_tensor * ids,
++        llama_lamq_lookups * lookups) {
+     GGML_ASSERT(!w.parts.empty());
+     // experts have no adapters and keep their row order
+     GGML_ASSERT(w.lora_a == nullptr && w.lora_b == nullptr && w.row_perm == nullptr && w.col_perm == nullptr);
+@@ -112,11 +114,20 @@ ggml_tensor * llama_lamq_build_mm_id(
+     if (shared) {
+         x = ggml_reshape_2d(ctx, x, n, n_tokens);
+     }
++
++    // a split pack: the store makes the selected experts resident before the slot maps are read
++    // (one lookup for the tensor `ids` as the caller has it, shared by the weights of the layer)
++    ggml_tensor * ids_flat = nullptr;
++    if (w.store) {
++        if (lookups == nullptr) {
++            throw std::runtime_error("lamq: the experts of a split pack need the lookups of the graph");
++        }
++        ids_flat = w.store->build_lookup(ctx, *lookups, w.store_layer, ids);
++    }
+     ids = ggml_is_contiguous(ids) ? ids : ggml_cont(ctx, ids);
+ 
+     ggml_tensor * x_rot    = nullptr; // rotated with the signs of the weight
+     ggml_tensor * x_ids    = nullptr; // one activation per id, for the signs of a slot
+-    ggml_tensor * ids_flat = nullptr;
+ 
+     std::map<int32_t, ggml_tensor *> groups;
+     for (const llama_lamq_part & p : w.parts) {
+@@ -464,7 +475,7 @@ void check_n(const char * key, size_t got, size_t want) {
+ 
+ } // namespace
+ 
+-std::unique_ptr<llama_lamq_index> llama_lamq_index::load(const gguf_context * meta, const std::string & path_gguf) {
++std::unique_ptr<llama_lamq_index> llama_lamq_index::load(const gguf_context * meta, const std::string & path_gguf, const std::string & router_mode) {
+     if (gguf_find_key(meta, "lamq.format") < 0) {
+         return nullptr;
+     }
+@@ -636,6 +647,86 @@ std::unique_ptr<llama_lamq_index> llama_lamq_index::load(const gguf_context * me
+             }
+         }
+         check_n("lamq.part.group", n_parts, ip);
++
++        // split packs: the experts in the cold files
++        const auto cold_file = get_arr<int32_t>(meta, "lamq.part.cold_file", GGUF_TYPE_INT32, false);
++        if (!cold_file.empty()) {
++            const auto cold_count  = get_arr<int32_t>(meta, "lamq.part.cold_count", GGUF_TYPE_INT32);
++            const auto cold_expert = get_arr<int32_t>(meta, "lamq.cold.expert",     GGUF_TYPE_INT32);
++            const auto cold_offset = get_arr<int64_t>(meta, "lamq.cold.offset",     GGUF_TYPE_INT64);
++            check_n("lamq.part.cold_file",  cold_file.size(),   n_parts);
++            check_n("lamq.part.cold_count", cold_count.size(),  n_parts);
++            check_n("lamq.cold.offset",     cold_offset.size(), 5 * cold_expert.size());
++            size_t jp = 0, ic = 0;
++            for (weight & w : idx->weights) {
++                for (part & p : w.parts) {
++                    p.cold_file  = cold_file[jp];
++                    p.cold_count = cold_count[jp];
++                    p.cold_first = (int32_t) ic;
++                    jp++;
++                    if (p.cold_count < 0 || ic + (size_t) p.cold_count > cold_expert.size() ||
++                            (p.cold_count > 0 && (w.kind != WEIGHT_EXPERTS || p.cold_file < 0 || p.cold_file >= (int32_t) idx->files.size()))) {
++                        throw std::runtime_error(format("lamq: weight %s has an invalid list of cold experts", w.name.c_str()));
++                    }
++                    ic += (size_t) p.cold_count;
++                }
++            }
++            check_n("lamq.cold.expert", cold_expert.size(), ic);
++            idx->cold.resize(cold_expert.size());
++            for (size_t i = 0; i < cold_expert.size(); ++i) {
++                idx->cold[i].expert = cold_expert[i];
++                for (int k = 0; k < 5; ++k) {
++                    idx->cold[i].offset[k] = cold_offset[5 * i + k];
++                }
++            }
++        }
++    }
++
++    // split packs: the router modes
++    if (gguf_find_key(meta, "lamq.router.modes") >= 0) {
++        idx->router_modes   = get_strs(meta, "lamq.router.modes");
++        idx->router_default = get_str(meta, "lamq.router.default", "");
++        idx->router_names   = get_strs(meta, "lamq.router.names");
++        idx->router_tensors = get_arr<int32_t>(meta, "lamq.router.tensors", GGUF_TYPE_INT32);
++        check_n("lamq.router.tensors", idx->router_tensors.size(), idx->router_modes.size() * idx->router_names.size());
++        if (std::find(idx->router_modes.begin(), idx->router_modes.end(), idx->router_default) == idx->router_modes.end()) {
++            throw std::runtime_error("lamq: the default router mode is not one of the pack's modes");
++        }
++        for (int32_t it : idx->router_tensors) {
++            if (it < 0 || it >= (int32_t) idx->tensors.size() || idx->tensors[it].file < 0 || idx->tensors[it].flags != 0 ||
++                    (idx->tensors[it].type != GGML_TYPE_F32 && idx->tensors[it].type != GGML_TYPE_F16 && idx->tensors[it].type != GGML_TYPE_BF16)) {
++                throw std::runtime_error("lamq: a router tensor is missing or not a float tensor of the pack");
++            }
++        }
++
++        // the routers of the chosen mode stand for the GGUF's router weights, as float matrices
++        const std::string & want = router_mode.empty() ? idx->router_default : router_mode;
++        const auto found = std::find(idx->router_modes.begin(), idx->router_modes.end(), want);
++        std::string all;
++        for (const std::string & m : idx->router_modes) {
++            all += (all.empty() ? "" : ", ") + m;
++        }
++        if (found == idx->router_modes.end()) {
++            throw std::runtime_error(format("lamq: unknown router mode %s; the pack has: %s", want.c_str(), all.c_str()));
++        }
++        const size_t im = (size_t) (found - idx->router_modes.begin());
++        for (size_t il = 0; il < idx->router_names.size(); ++il) {
++            weight w;
++            w.name = idx->router_names[il];
++            w.kind = WEIGHT_DENSE;
++            part p;
++            p.kind  = PART_DENSE;
++            p.codes = idx->router_tensors[im * idx->router_names.size() + il];
++            w.parts.push_back(p);
++            if (!idx->by_name.emplace(w.name, idx->weights.size()).second) {
++                throw std::runtime_error(format("lamq: duplicate weight %s", w.name.c_str()));
++            }
++            idx->weights.push_back(std::move(w));
++        }
++        idx->router_mode = want;
++        LLAMA_LOG_INFO("%s: router mode %s (the pack has: %s)\n", __func__, want.c_str(), all.c_str());
++    } else if (!router_mode.empty()) {
++        throw std::runtime_error(format("lamq: router mode %s asked for, the pack has no router modes", router_mode.c_str()));
+     }
+ 
+     // the PLE table
+@@ -875,17 +966,31 @@ void llama_lamq_index::check_shapes() {
+         int64_t n = 0, n_expert = 0, n_slots = 0;
+         std::map<int32_t, int64_t> group_rows;
+         for (const part & p : w.parts) {
+-            const tensor * codes = loaded(p.codes);
++            // a part of a split pack without resident experts: its tensors describe one expert in the cold file
++            const bool cold_only = experts && p.cold_count > 0 && p.codes >= 0 && (tensors[p.codes].flags & TENSOR_NO_LOAD);
++            const auto slab = [&](int32_t it) -> const tensor * {
++                if (it >= 0 && cold_only) {
++                    if (!(tensors[it].flags & TENSOR_NO_LOAD) || tensors[it].file != p.cold_file) {
++                        bad("a part without resident experts refers to a tensor outside its cold file");
++                    }
++                    return &tensors[it];
++                }
++                return loaded(it);
++            };
++            const tensor * codes = slab(p.codes);
+             const int64_t m     = codes->ne[1];
+             const int64_t slots = codes->ne[2];
++            if (cold_only && slots != 1) {
++                bad("a part without resident experts describes more than one slot");
++            }
+             int64_t n_p = 0;
+             n_slots = std::max(n_slots, slots);
+             if (codes->ne[3] != 1 || (!experts && slots != 1)) {
+                 bad("a part's codes have too many dimensions");
+             }
+ 
+-            const tensor * signs_in  = loaded(p.signs_in);
+-            const tensor * signs_out = loaded(p.signs_out);
++            const tensor * signs_in  = slab(p.signs_in);
++            const tensor * signs_out = slab(p.signs_out);
+             const tensor * slot_map  = loaded(p.slot_map);
+ 
+             if (p.kind == PART_DENSE) {
+@@ -894,8 +999,8 @@ void llama_lamq_index::check_shapes() {
+                 }
+                 n_p = codes->ne[0];
+             } else if (p.kind == PART_NVFP4R) {
+-                const tensor * bs    = loaded(p.scales);
+-                const tensor * outer = loaded(p.table);
++                const tensor * bs    = slab(p.scales);
++                const tensor * outer = slab(p.table);
+                 n_p = 2 * codes->ne[0];
+                 if (codes->type != GGML_TYPE_I8 || bs->type != GGML_TYPE_I8 || outer->type != GGML_TYPE_F32 || n_p % 16 != 0 ||
+                         bs->ne[0] != n_p / 16 || bs->ne[1] != m || bs->ne[2] != slots || outer->n_elements() != slots || outer->ne[0] != slots ||
+@@ -903,7 +1008,7 @@ void llama_lamq_index::check_shapes() {
+                     bad("an nvfp4r part has tensors of the wrong shape");
+                 }
+             } else if (p.kind <= PART_LM) {
+-                const tensor * scales = loaded(p.scales);
++                const tensor * scales = slab(p.scales);
+                 // the width is that of the input signs; without any, what the codes hold
+                 const tensor * s = signs_in ? signs_in : loaded(w.signs_in);
+                 n_p = s ? s->ne[0] : (int64_t) (codes->ne[0] * ggml_type_size(codes->type) * 8 / p.fmt.k);
+@@ -940,11 +1045,30 @@ void llama_lamq_index::check_shapes() {
+                 }
+                 for (int64_t e = 0; e < n_expert; ++e) {
+                     const int32_t slot = inline_data[slot_map->offset + e];
+-                    if (slot < -1 || slot >= slots) {
++                    if (slot < -1 || slot >= (cold_only ? 0 : slots)) {
+                         bad("a slot map points outside its slab");
+                     }
+                 }
+             }
++            if (p.cold_count > 0) {
++                if (!slot_map || p.kind == PART_DENSE || p.cold_first < 0 || (size_t) p.cold_first + p.cold_count > cold.size()) {
++                    bad("a part with cold experts has no slot map or is a float matrix");
++                }
++                const bool is_slab[5] = { true, true, p.kind == PART_NVFP4R, true, true };
++                for (int32_t ic = p.cold_first; ic < p.cold_first + p.cold_count; ++ic) {
++                    const cold_entry & c = cold[ic];
++                    if (c.expert < 0 || c.expert >= n_expert || inline_data[slot_map->offset + c.expert] != -1) {
++                        bad("a cold expert is out of range or also resident");
++                    }
++                    for (int k = 0; k < 5; ++k) {
++                        const int32_t it = p.slab_ref(k);
++                        const bool has = is_slab[k] && it >= 0;
++                        if (has != (c.offset[k] >= 0) || (has && c.offset[k] + tensors[it].n_bytes() / slots > file_sizes[p.cold_file])) {
++                            bad("a cold expert does not have the part's tensors inside the cold file");
++                        }
++                    }
++                }
++            }
+             if (experts && p.kind >= PART_DENSE && (!signs_in || !slot_map)) {
+                 bad("a dense expert part needs its own input signs and a slot map");
+             }
+@@ -1032,6 +1156,16 @@ static float lamq_e4m3(uint8_t v) {
+     return sign ? -mag : mag;
+ }
+ 
++void llama_lamq_nvfp4r_decode(const uint8_t * codes, const uint8_t * block_scales, float outer, int64_t n, int64_t m, float * out) {
++    for (int64_t r = 0; r < m; ++r) {
++        for (int64_t j = 0; j < n; ++j) {
++            const uint8_t byte = codes[r * (n / 2) + j / 2];
++            const float v = k_lamq_e2m1[(j & 1) ? byte >> 4 : byte & 0xF];
++            out[r * n + j] = v * lamq_e4m3(block_scales[r * (n / 16) + j / 16]) * outer;
++        }
++    }
++}
++
+ void llama_lamq_index::load_ple(llama_lamq_ple & ple, const weight & src, ggml_tensor * handle, bool no_alloc) const {
+     if (ple.handle) {
+         throw std::runtime_error("lamq: more than one PLE table");
+@@ -1136,7 +1270,7 @@ void llama_lamq_index::load_ple(llama_lamq_ple & ple, const weight & src, ggml_t
+             ple.n_rows, ple.dim, ple.buckets.size());
+ }
+ 
+-void llama_lamq_index::load_tensors(llama_lamq & lamq, bool no_alloc, std::vector<ctx_bufs> & owned) {
++void llama_lamq_index::load_tensors(llama_lamq & lamq, bool no_alloc, std::vector<ctx_bufs> & owned, const store_params & sp) {
+     if (!no_alloc) {
+         check_files();
+     }
+@@ -1146,6 +1280,8 @@ void llama_lamq_index::load_tensors(llama_lamq & lamq, bool no_alloc, std::vecto
+         std::map<int32_t, ggml_tensor *> made;                  // by index in `tensors`
+         std::map<std::pair<int32_t, int>, ggml_tensor *> derived; // made here from the tensor: 0 nvfp4r as floats, 1 slot map without -1
+         std::vector<std::pair<ggml_tensor *, std::vector<uint8_t>>> host; // tensors with data made here
++        // slabs of a split pack: the tensor's first slots are the resident experts, read from the tensor `second`
++        std::vector<std::pair<ggml_tensor *, int32_t>> slabs;
+     };
+     std::map<ggml_backend_buffer_type_t, dev_tensors> devs;
+ 
+@@ -1153,7 +1289,7 @@ void llama_lamq_index::load_tensors(llama_lamq & lamq, bool no_alloc, std::vecto
+         dev_tensors & d = devs[buft];
+         if (!d.ctx) {
+             ggml_init_params params = {
+-                /*.mem_size   =*/ ggml_tensor_overhead() * (2 * tensors.size() + 8),
++                /*.mem_size   =*/ ggml_tensor_overhead() * (3 * tensors.size() + 8),
+                 /*.mem_buffer =*/ NULL,
+                 /*.no_alloc   =*/ true,
+             };
+@@ -1289,14 +1425,7 @@ void llama_lamq_index::load_tensors(llama_lamq & lamq, bool no_alloc, std::vecto
+             std::vector<uint8_t> data((size_t) (n * m * slots) * sizeof(float));
+             float * W = (float *) data.data();
+             for (int64_t s = 0; s < slots; ++s) {
+-                for (int64_t r = 0; r < m; ++r) {
+-                    const size_t row = (size_t) (s * m + r);
+-                    for (int64_t j = 0; j < n; ++j) {
+-                        const uint8_t byte = c[row * (n / 2) + j / 2];
+-                        const float v = k_lamq_e2m1[(j & 1) ? byte >> 4 : byte & 0xF];
+-                        W[row * n + j] = v * lamq_e4m3(bs[row * (n / 16) + j / 16]) * outer[s];
+-                    }
+-                }
++                llama_lamq_nvfp4r_decode(c.data() + s * m * (n / 2), bs.data() + s * m * (n / 16), outer[s], n, m, W + s * m * n);
+             }
+             d.host.emplace_back(t, std::move(data));
+         }
+@@ -1323,6 +1452,60 @@ void llama_lamq_index::load_tensors(llama_lamq & lamq, bool no_alloc, std::vecto
+         return d.derived[key] = t;
+     };
+ 
++    // split packs: the slabs of the experts get cache slots after the resident ones (llama_lamq_store)
++    // the bytes one slot of a part takes on the device
++    const auto slot_bytes = [&](const part & p) -> int64_t {
++        const int64_t slots = tensors[p.codes].ne[2];
++        if (p.kind == PART_NVFP4R) {
++            return 2 * tensors[p.codes].ne[0] * tensors[p.codes].ne[1] * (int64_t) sizeof(float) + 16;
++        }
++        int64_t res = 0;
++        for (int32_t it : { p.codes, p.scales, p.signs_in, p.signs_out }) {
++            if (it >= 0) {
++                res += tensors[it].n_elements() / slots * (int64_t) ggml_type_size(loaded_type(tensors[it]));
++            }
++        }
++        return res;
++    };
++    int64_t cold_bytes = 0;
++    for (const handle & h : handles) {
++        for (const part & p : weights[h.weight].parts) {
++            if (p.cold_count > 0) {
++                cold_bytes += p.cold_count * slot_bytes(p);
++            }
++        }
++    }
++    const auto cache_slots = [&](const part & p) -> int32_t {
++        if (p.cold_count == 0) {
++            return 0;
++        }
++        int64_t n = p.cold_count;
++        if (sp.cache_slots > 0) {
++            n = sp.cache_slots;
++        } else if (cold_bytes > sp.cache_bytes) {
++            n = (int64_t) ((double) p.cold_count * (double) sp.cache_bytes / (double) cold_bytes);
++        }
++        // one token's experts always fit
++        n = std::max<int64_t>(n, std::max(sp.n_expert_used, 1));
++        return (int32_t) std::min<int64_t>(n, p.cold_count);
++    };
++    std::shared_ptr<llama_lamq_store> store;
++    int64_t store_cache_bytes = 0, store_cache_slots = 0;
++
++    // a tensor of a slab: tensor `it` with `slots` slots in dimension `dim` (the resident experts first)
++    const auto slab_tensor = [&](ggml_backend_buffer_type_t buft, int32_t it, int dim, int64_t slots) -> ggml_tensor * {
++        dev_tensors & d = ctx_of(buft);
++        const tensor & src = tensors[it];
++        int64_t ne[4] = { src.ne[0], src.ne[1], src.ne[2], src.ne[3] };
++        ne[dim] = slots;
++        ggml_tensor * t = ggml_new_tensor(d.ctx.get(), loaded_type(src), 4, ne);
++        ggml_set_name(t, ("lamq." + src.name + ".slab").c_str());
++        if (!(src.flags & TENSOR_NO_LOAD)) {
++            d.slabs.emplace_back(t, it);
++        }
++        return t;
++    };
++
+     size_t n_parts = 0;
+     for (const handle & h : handles) {
+         const weight & src = weights[h.weight];
+@@ -1403,9 +1586,95 @@ void llama_lamq_index::load_tensors(llama_lamq & lamq, bool no_alloc, std::vecto
+         w.lora_b    = get(h.buft, src.lora_b);
+         w.row_perm  = get(h.buft, src.row_perm);
+         w.col_perm  = get(h.buft, src.col_perm);
++        const bool split = std::any_of(src.parts.begin(), src.parts.end(), [](const part & p) { return p.cold_count > 0; });
++        if (split) {
++            int32_t file = -1;
++            for (const part & p : src.parts) {
++                if (p.cold_count > 0 && file >= 0 && p.cold_file != file) {
++                    throw std::runtime_error(format("lamq: weight %s reads more than one cold file", src.name.c_str()));
++                }
++                file = p.cold_count > 0 ? p.cold_file : file;
++            }
++            if (!store) {
++                store = std::make_shared<llama_lamq_store>(sp.direct_io, no_alloc);
++            }
++            w.store       = store.get();
++            w.store_layer = store->add_layer(dir + "/" + files[file], src.n_expert);
++        }
+         for (const part & p : src.parts) {
+             llama_lamq_part lp;
+             lp.fmt = p.fmt;
++            if (split) {
++                // slabs with cache slots; the slot is the last dimension of each tensor
++                const bool    templ   = tensors[p.codes].flags & TENSOR_NO_LOAD;
++                const int64_t n_hot   = templ ? 0 : tensors[p.codes].ne[2];
++                const int64_t n_cache = cache_slots(p);
++                const int64_t slots   = std::max<int64_t>(n_hot + n_cache, 1);
++                const int64_t in_file = tensors[p.codes].ne[2];
++
++                llama_lamq_store::slab sl;
++                sl.name    = src.name + (p.kind == PART_NVFP4R ? " (nvfp4r)" : format(" (kind %d, %d bits)", p.kind, p.fmt.k));
++                sl.n_hot   = (int32_t) n_hot;
++                sl.n_cache = (int32_t) n_cache;
++                const auto comp = [&](int k, int dim, bool on_device) {
++                    const int32_t it = p.slab_ref(k);
++                    if (it < 0) {
++                        return (ggml_tensor *) nullptr;
++                    }
++                    sl.comp[k].file_bytes = tensors[it].n_bytes() / in_file;
++                    sl.comp[k].sign_bits  = tensors[it].flags & TENSOR_SIGN_BITS;
++                    sl.comp[k].tensor     = on_device ? slab_tensor(h.buft, it, dim, slots) : nullptr;
++                    return sl.comp[k].tensor;
++                };
++                if (p.kind == PART_NVFP4R) {
++                    const tensor & codes = tensors[p.codes];
++                    sl.n = 2 * codes.ne[0];
++                    sl.m = codes.ne[1];
++                    comp(0, 2, false);
++                    comp(1, 2, false);
++                    comp(2, 0, false);
++                    dev_tensors & d = ctx_of(h.buft);
++                    const int64_t ne[4] = { sl.n, sl.m, slots, 1 };
++                    lp.dense = host_tensor(d, GGML_TYPE_F32, ne, "lamq." + codes.name + ".dense.slab");
++                    if (!no_alloc && n_hot > 0) {
++                        const std::vector<uint8_t> c  = read_raw(p.codes);
++                        const std::vector<uint8_t> bs = read_raw(p.scales);
++                        const std::vector<float> outer = read_f32(p.table);
++                        std::vector<uint8_t> data((size_t) (sl.n * sl.m * n_hot) * sizeof(float));
++                        for (int64_t s = 0; s < n_hot; ++s) {
++                            llama_lamq_nvfp4r_decode(c.data() + s * sl.m * (sl.n / 2), bs.data() + s * sl.m * (sl.n / 16), outer[s], sl.n, sl.m,
++                                    (float *) data.data() + s * sl.m * sl.n);
++                        }
++                        d.host.emplace_back(lp.dense, std::move(data));
++                    }
++                    sl.dense = lp.dense;
++                } else {
++                    lp.codes  = comp(0, 2, true);
++                    lp.scales = comp(1, 1, true);
++                    lp.table  = get(h.buft, p.table);
++                }
++                lp.signs_in  = comp(3, 1, true);
++                lp.signs_out = comp(4, 1, true);
++                lp.slot_map  = get(h.buft, p.slot_map);
++                lp.group     = p.group;
++                if (lp.dense) {
++                    lp.slot_map0 = slot_map0(h.buft, p.slot_map);
++                }
++                sl.slot_map  = lp.slot_map;
++                sl.slot_map0 = lp.slot_map0;
++                sl.map.assign(inline_data.begin() + tensors[p.slot_map].offset, inline_data.begin() + tensors[p.slot_map].offset + src.n_expert);
++                for (int32_t ic = p.cold_first; ic < p.cold_first + p.cold_count; ++ic) {
++                    llama_lamq_store::cold_expert ce;
++                    ce.expert = cold[ic].expert;
++                    std::copy(cold[ic].offset, cold[ic].offset + 5, ce.offset);
++                    sl.cold.push_back(ce);
++                }
++                store_cache_slots += n_cache;
++                store_cache_bytes += n_cache * slot_bytes(p);
++                store->add_slab(w.store_layer, std::move(sl));
++                w.parts.push_back(lp);
++                continue;
++            }
+             if (p.kind == PART_DENSE) {
+                 lp.dense = get(h.buft, p.codes);
+             } else if (p.kind == PART_NVFP4R) {
+@@ -1459,7 +1728,14 @@ void llama_lamq_index::load_tensors(llama_lamq & lamq, bool no_alloc, std::vecto
+                 ggml_backend_tensor_set(t, data.data(), 0, data.size());
+             }
+             for (const auto & [t, data] : d.host) {
+-                GGML_ASSERT(data.size() == ggml_nbytes(t));
++                GGML_ASSERT(data.size() <= ggml_nbytes(t)); // less: the resident slots of a slab
++                ggml_backend_tensor_set(t, data.data(), 0, data.size());
++            }
++            for (const auto & [t, it] : d.slabs) {
++                const std::vector<uint8_t> data = read(it);
++                if (data.size() > ggml_nbytes(t)) {
++                    throw std::runtime_error(format("lamq: tensor %s has %zu bytes, its slab %zu", tensors[it].name.c_str(), data.size(), ggml_nbytes(t)));
++                }
+                 ggml_backend_tensor_set(t, data.data(), 0, data.size());
+             }
+ 
+@@ -1468,6 +1744,15 @@ void llama_lamq_index::load_tensors(llama_lamq & lamq, bool no_alloc, std::vecto
+         owned.emplace_back(std::move(d.ctx), std::move(bufs));
+     }
+ 
++    if (store) {
++        store->finish();
++        lamq.store = store;
++        const int64_t most = store->max_experts();
++        LLAMA_LOG_INFO("%s: expert store: %zu slabs, %zu cold experts (%.2f MiB), %" PRId64 " cache slots (%.2f MiB), %s, direct I/O %s\n", __func__,
++                store->n_slabs(), store->n_cold(), cold_bytes / 1024.0 / 1024.0, store_cache_slots, store_cache_bytes / 1024.0 / 1024.0,
++                most == INT64_MAX ? "no evictions" : format("at most %" PRId64 " experts a lookup", most).c_str(), sp.direct_io ? "on" : "off");
++    }
++
+     LLAMA_LOG_INFO("%s: %zu packed weight(s) in %zu part(s)%s\n", __func__,
+             lamq.weights.size() + (lamq.embd.handle ? 1 : 0) + (lamq.ple.handle ? 1 : 0), n_parts, no_alloc ? " (no data)" : "");
+ }
+diff --git a/src/llama-lamq.h b/src/llama-lamq.h
+index e2e9dea..dda8afb 100644
+--- a/src/llama-lamq.h
++++ b/src/llama-lamq.h
+@@ -4,11 +4,15 @@
+ #include "ggml-cpp.h"
+ #include "gguf.h"
+ 
++#include <functional>
+ #include <memory>
+ #include <string>
+ #include <unordered_map>
++#include <utility>
+ #include <vector>
+ 
++class llama_lamq_store;
++
+ // LookAtMyQuant (LAMQ) packed weights
+ //
+ // A packed matrix W [m, n] is stored as codes Q in a rotated basis (see ggml_lamq_mul_mat and ggml_lamq_rot):
+@@ -58,6 +62,17 @@ struct llama_lamq_weight {
+     ggml_tensor * lora_b    = nullptr; // [r, m]
+     ggml_tensor * row_perm  = nullptr; // i32 [m']: row i of the result is row row_perm[i] of the parts (dense only)
+     ggml_tensor * col_perm  = nullptr; // i32 [n]: the matrix reads x[col_perm[j]] as its input j (dense only)
++
++    // experts of a split pack: the slabs of the parts have cache slots that the store fills from the pack's cold
++    // file when an expert is selected (see llama-lamq-store.h); the ids go through the store's lookup first
++    llama_lamq_store * store       = nullptr;
++    int32_t            store_layer = -1;
++};
++
++// the store lookups of the graph that is being built: one per layer, shared by the layer's weights
++struct llama_lamq_lookups {
++    ggml_backend_sched_t sched = nullptr; // the scheduler that will run the graph
++    std::vector<std::pair<std::pair<const ggml_tensor *, int32_t>, ggml_tensor *>> made; // (ids, layer) -> looked-up ids
+ };
+ 
+ // a token embedding whose rows are decoded on the host, one per token
+@@ -131,11 +146,15 @@ void llama_lamq_ple_hash(
+         bool             signed_mod,
+         int32_t        * rows);
+ 
++// an nvfp4r matrix as floats: codes [n / 2, m] nibbles, block_scales [n / 16, m], out [n, m]
++void llama_lamq_nvfp4r_decode(const uint8_t * codes, const uint8_t * block_scales, float outer, int64_t n, int64_t m, float * out);
++
+ struct llama_lamq {
+     std::unordered_map<const ggml_tensor *, llama_lamq_weight> weights; // handle -> packed weight
+ 
+     llama_lamq_embd embd;
+     llama_lamq_ple  ple;
++    std::shared_ptr<llama_lamq_store> store; // split packs only
+ 
+     bool empty() const {
+         return weights.empty() && embd.handle == nullptr && ple.handle == nullptr;
+@@ -158,11 +177,13 @@ ggml_tensor * llama_lamq_build_mm(
+ 
+ // the experts ids [n_ids, n_tokens] applied to cur: [m, n_ids, n_tokens]
+ // cur is [n, n_ids, n_tokens], one activation per id, or [n, 1, n_tokens] / [n, n_tokens], one per token
++// lookups: needed for the experts of a split pack (w.store); one for the whole graph
+ ggml_tensor * llama_lamq_build_mm_id(
+         ggml_context * ctx,
+         const llama_lamq_weight & w,
+         ggml_tensor * cur,
+-        ggml_tensor * ids);
++        ggml_tensor * ids,
++        llama_lamq_lookups * lookups = nullptr);
+ 
+ // the rows of the tokens: rows [n_embd, 1, n_tokens] and bucket_ids [1, n_tokens] as llama_lamq_embd::decode gives them
+ ggml_tensor * llama_lamq_build_embd(
+@@ -206,6 +227,19 @@ ggml_tensor * llama_lamq_build_embd(
+ //   lamq.part.codes, .scales, .table, .signs_in, .signs_out, .slot_map          [i32]
+ //   lamq.part.group          [i32]
+ //
++//   split packs (optional): the experts of a part that are not resident are records of a cold file. Such a part's
++//   codes, scales, signs (and an nvfp4r part's table) have the resident experts as their slots; a part without
++//   resident experts refers to tensors with flag 2 and one slot, which describe one expert in the cold file.
++//   lamq.part.cold_file      [i32]  index in lamq.files, -1 if the part has no cold experts
++//   lamq.part.cold_count     [i32]  its cold experts are the next cold_count entries of lamq.cold.*
++//   lamq.cold.expert         [i32]  the expert
++//   lamq.cold.offset         [i64]  5 per entry: where its codes, scales, table, signs_in and signs_out are in the
++//                                   cold file (-1: the part has none), each as one slot of the part's tensor
++//   lamq.router.modes        [str]  router modes of a split pack; lamq.router.default  str
++//   lamq.router.names        [str]  per layer, the GGUF tensor a router stands for; that tensor is not in the GGUF
++//   lamq.router.tensors      [i32]  modes x layers: float matrices [n_embd, n_expert]; those of the chosen mode
++//                                   are loaded as dense weights
++//
+ //   with a PLE table: lamq.ple.bucket_ids, lamq.ple.block_prefix (tensor indices), lamq.ple.block_rows  i32
+ struct llama_lamq_index {
+     enum weight_kind {
+@@ -250,6 +284,26 @@ struct llama_lamq_index {
+         ggml_lamq_format fmt = {}; // kinds RTR, HT and LM
+         int32_t codes = -1, scales = -1, table = -1, signs_in = -1, signs_out = -1, slot_map = -1;
+         int32_t group = 0;
++        // split packs: entries [cold_first, cold_first + cold_count) of `cold` are this part's experts in cold_file
++        int32_t cold_file = -1, cold_first = 0, cold_count = 0;
++        // the references by number: codes, scales, table, signs_in, signs_out
++        int32_t slab_ref(int k) const {
++            const int32_t refs[5] = { codes, scales, table, signs_in, signs_out };
++            return refs[k];
++        }
++    };
++
++    struct cold_entry {
++        int32_t expert = -1;
++        int64_t offset[5] = { -1, -1, -1, -1, -1 }; // as part::slab_ref
++    };
++
++    // what load_tensors needs to size the slabs of a split pack
++    struct store_params {
++        int64_t cache_bytes   = 1024ll * 1024 * 1024; // for the cache slots of all slabs together
++        int32_t cache_slots   = 0;                    // > 0: this many cache slots in every slab instead (tests)
++        int32_t n_expert_used = 1;                    // every slab can hold the experts of one token
++        bool    direct_io     = false;                // read the cold files with O_DIRECT
+     };
+ 
+     struct weight {
+@@ -271,6 +325,12 @@ struct llama_lamq_index {
+     std::vector<int32_t>     inline_data;
+ 
+     int32_t ple_bucket_ids = -1, ple_block_prefix = -1, ple_block_rows = 0;
++    std::vector<cold_entry>  cold;
++    std::vector<std::string> router_modes;
++    std::string              router_default;
++    std::vector<std::string> router_names;   // [layers]
++    std::vector<int32_t>     router_tensors; // [modes x layers]
++    std::string              router_mode;    // the mode in use: its routers are dense weights under router_names
+     std::vector<tensor>      tensors;
+     std::vector<weight>      weights;
+ 
+@@ -286,7 +346,8 @@ struct llama_lamq_index {
+     ggml_context_ptr    ctx_handles;
+ 
+     // nullptr if the GGUF has no lamq.format; throws on metadata it cannot read
+-    static std::unique_ptr<llama_lamq_index> load(const gguf_context * meta, const std::string & path_gguf);
++    // router_mode: a split pack's routers (empty: the pack's default); throws for a mode the pack does not have
++    static std::unique_ptr<llama_lamq_index> load(const gguf_context * meta, const std::string & path_gguf, const std::string & router_mode = "");
+ 
+     bool has(const std::string & name) const {
+         return by_name.count(name) > 0;
+@@ -298,7 +359,7 @@ struct llama_lamq_index {
+     // make the tensors of every handle, read them from the pack and fill `lamq`
+     // no_alloc: the tensors get a dummy buffer and no data
+     using ctx_bufs = std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>;
+-    void load_tensors(llama_lamq & lamq, bool no_alloc, std::vector<ctx_bufs> & owned);
++    void load_tensors(llama_lamq & lamq, bool no_alloc, std::vector<ctx_bufs> & owned, const store_params & sp);
+ 
+ private:
+     // the files are those the index was made for, and every weight's tensors fit each other: throws otherwise
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 72ef8b2..c4ed92d 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -29,6 +29,7 @@
+ #include <cassert>
+ #include <cfloat>
+ #include <cstdint>
++#include <cinttypes>
+ #include <cstdlib>
+ #include <cstring>
+ #include <cmath>
+@@ -1619,7 +1620,8 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
+ 
+     // an index GGUF of a LAMQ pack: the packed weights are not tensors of the GGUF, see create_tensor()
+     // a model that is not loaded from a file (llama_model_init_from_user) has no path
+-    lamq_index = llama_lamq_index::load(ml.metadata, ml.files.empty() ? std::string() : ml.files.at(0)->path());
++    lamq_index = llama_lamq_index::load(ml.metadata, ml.files.empty() ? std::string() : ml.files.at(0)->path(),
++            params.lamq_router_mode ? params.lamq_router_mode : "");
+     if (lamq_index && params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+         throw std::runtime_error("LLAMA_SPLIT_MODE_TENSOR is not supported for LAMQ packs, use -sm layer");
+     }
+@@ -2163,9 +2165,25 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         }
+     }
+ 
++    // split packs: the cache of the expert store
++    llama_lamq_index::store_params lamq_sp;
++    if (lamq_index) {
++        const char * env_mib    = getenv("LLAMA_LAMQ_CACHE_MIB");
++        const char * env_slots  = getenv("LLAMA_LAMQ_CACHE_SLOTS");
++        const char * env_direct = getenv("LLAMA_LAMQ_DIRECT_IO");
++        int64_t mib = params.lamq_cache_mib >= 0 ? params.lamq_cache_mib : (env_mib ? atoll(env_mib) : 1024);
++        if (mib > 2048) {
++            LLAMA_LOG_WARN("%s: a LAMQ expert cache of %" PRId64 " MiB: device buffers are not swappable\n", __func__, mib);
++        }
++        lamq_sp.cache_bytes   = std::max<int64_t>(mib, 0) * 1024 * 1024;
++        lamq_sp.cache_slots   = env_slots ? atoi(env_slots) : 0;
++        lamq_sp.n_expert_used = (int32_t) hparams.n_expert_used_max();
++        lamq_sp.direct_io     = env_direct && atoi(env_direct) != 0;
++    }
++
+     if (ml.no_alloc) {
+         if (lamq_index) {
+-            lamq_index->load_tensors(lamq, true, pimpl->ctxs_bufs);
++            lamq_index->load_tensors(lamq, true, pimpl->ctxs_bufs, lamq_sp);
+         }
+         return true;
+     }
+@@ -2199,7 +2217,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+     load_tensors_hadamard();
+ 
+     if (lamq_index) {
+-        lamq_index->load_tensors(lamq, false, pimpl->ctxs_bufs);
++        lamq_index->load_tensors(lamq, false, pimpl->ctxs_bufs, lamq_sp);
+     }
+ 
+     return true;
+@@ -3756,6 +3774,8 @@ llama_model_params llama_model_default_params() {
+         /*.progress_callback           =*/ nullptr,
+         /*.progress_callback_user_data =*/ nullptr,
+         /*.kv_overrides                =*/ nullptr,
++        /*.lamq_cache_mib              =*/ -1,
++        /*.lamq_router_mode            =*/ nullptr,
+         /*.vocab_only                  =*/ false,
+         /*.check_tensors               =*/ false,
+         /*.use_extra_bufts             =*/ true,
+diff --git a/tests/test-lamq-sweep.cpp b/tests/test-lamq-sweep.cpp
+index a380c63..fbfb4b9 100644
+--- a/tests/test-lamq-sweep.cpp
++++ b/tests/test-lamq-sweep.cpp
+@@ -11,11 +11,16 @@
+ // A dense matrix goes through llama_lamq_build_mm on 3 columns; experts through llama_lamq_build_mm_id, every
+ // expert once, with one activation per id and with one per token. The token embedding and the PLE table are
+ // decoded on the host and are not part of this.
++// The experts of a split pack go through the expert store (llama-lamq-store.h): the lookup, the slot maps and
++// the copy callback of the scheduler, hot and cold experts alike, in pieces as large as the store's cache allows.
++// LLAMA_LAMQ_CACHE_SLOTS=2 makes the cache small enough to evict; the results do not depend on the pieces, so a
++// run of the whole pack can be the reference of a run of the split pack.
+ 
+ #include "lamq-test.h"
+ 
+ #include "llama.h"
+ #include "llama-lamq.h"
++#include "llama-lamq-store.h"
+ #include "llama-model.h"
+ 
+ #include <algorithm>
+@@ -51,6 +56,7 @@ struct result {
+ int main(int argc, char ** argv) {
+     std::string path_model, path_out, path_ref, filter;
+     int    n_gpu_layers = 0;
++    int    cache_mib    = -1;
+     bool   no_gpu       = false;
+     double tol          = 1e-4;
+ 
+@@ -73,6 +79,8 @@ int main(int argc, char ** argv) {
+             tol = atof(next());
+         } else if (arg == "--filter") {
+             filter = next();
++        } else if (arg == "--lamq-cache-mib") {
++            cache_mib = atoi(next());
+         } else if (arg == "-ngl") {
+             n_gpu_layers = atoi(next());
+         } else if (arg == "--no-gpu") {
+@@ -90,7 +98,8 @@ int main(int argc, char ** argv) {
+     llama_backend_init();
+ 
+     llama_model_params mparams = llama_model_default_params();
+-    mparams.n_gpu_layers = no_gpu ? 0 : n_gpu_layers;
++    mparams.n_gpu_layers   = no_gpu ? 0 : n_gpu_layers;
++    mparams.lamq_cache_mib = cache_mib;
+     ggml_backend_dev_t no_devices[] = { nullptr };
+     if (no_gpu) {
+         mparams.devices = no_devices;
+@@ -116,9 +125,20 @@ int main(int argc, char ** argv) {
+             }
+         }
+     }
++    if (!no_gpu && n_gpu_layers != 0 && backends.empty()) {
++        // without this the run would compare the CPU with itself and pass
++        printf("FAIL: -ngl %d, but the model has no GPU device\n", n_gpu_layers);
++        llama_model_free(model);
++        return 1;
++    }
+     backends.push_back(init_backend("CPU"));
+     ggml_backend_sched_t sched = ggml_backend_sched_new(backends.data(), nullptr, (int) backends.size(), 4096, false, true);
+ 
++    if (model->lamq.store) {
++        // a split pack: the lookups of the expert store run in the scheduler's copy callback, as in llama_context
++        ggml_backend_sched_set_copy_callback(sched, llama_lamq_store::sched_copy, model->lamq.store.get());
++    }
++
+     std::vector<llama_lamq_index::handle> handles = index.handles;
+     std::sort(handles.begin(), handles.end(), [&](const auto & a, const auto & b) {
+         return index.weights[a.weight].name < index.weights[b.weight].name;
+@@ -133,7 +153,7 @@ int main(int argc, char ** argv) {
+         return 1;
+     }
+ 
+-    int n_dense = 0, n_experts = 0, n_host = 0, n_cases = 0, n_fail = 0, n_off_device = 0;
++    int n_dense = 0, n_experts = 0, n_host = 0, n_cases = 0, n_fail = 0, n_off_device = 0, n_graphs = 0, n_plain = 0;
+     double      worst[2] = { 0.0, 0.0 };
+     std::string worst_name[2];
+ 
+@@ -152,6 +172,12 @@ int main(int argc, char ** argv) {
+             n_fail++;
+             continue;
+         }
++        // a plain float matrix (the routers of a split pack): nothing packed in it
++        if (iw.signs_in < 0 && iw.signs_out < 0 && iw.row_scale < 0 && iw.lora_a < 0 && iw.row_perm < 0 && iw.col_perm < 0 &&
++                std::all_of(iw.parts.begin(), iw.parts.end(), [](const auto & p) { return p.kind == llama_lamq_index::PART_DENSE; })) {
++            n_plain++;
++            continue;
++        }
+         const bool experts = iw.kind == llama_lamq_index::WEIGHT_EXPERTS;
+         (experts ? n_experts : n_dense)++;
+ 
+@@ -159,28 +185,21 @@ int main(int argc, char ** argv) {
+         const int64_t n_ids = experts ? std::min<int64_t>(iw.n_expert, 4) : 0;
+         const int64_t n_tok = experts ? (iw.n_expert + n_ids - 1) / n_ids : 3;
+ 
+-        ggml_init_params ip = { ggml_tensor_overhead() * 4096 + ggml_graph_overhead_custom(4096, false), nullptr, true };
+-        ggml_context * ctx = ggml_init(ip);
+-        ggml_cgraph *  gf  = ggml_new_graph_custom(ctx, 4096, false);
+-
+         rng r(iw.name);
+-        std::vector<std::pair<ggml_tensor *, std::vector<float>>> inputs;
+-        const auto input = [&](int64_t d0, int64_t d1, int64_t d2) {
+-            ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d0, d1, d2);
+-            ggml_set_input(x);
+-            std::vector<float> v(d0 * d1 * d2);
++        const auto random = [&](int64_t count) {
++            std::vector<float> v(count);
+             for (float & f : v) {
+                 f = r.uniform();
+             }
+-            inputs.emplace_back(x, std::move(v));
+-            return x;
++            return v;
+         };
+ 
+-        std::vector<std::pair<std::string, ggml_tensor *>> outputs;
+-        ggml_tensor *        ids = nullptr;
++        // the inputs of the whole weight; a split pack's experts then go through the store in pieces that fit
++        // its cache, which changes nothing in the result: a column depends on its own activation and expert only
+         std::vector<int32_t> ids_data;
++        std::vector<float>   x_dense, x_ids, x_tok;
+         if (!experts) {
+-            outputs.emplace_back("mm", llama_lamq_build_mm(ctx, *w, input(n, n_tok, 1)));
++            x_dense = random(n * n_tok);
+         } else {
+             // every expert once, in a shuffled order
+             std::vector<int32_t> order(iw.n_expert);
+@@ -194,36 +213,114 @@ int main(int argc, char ** argv) {
+             for (size_t i = 0; i < ids_data.size(); ++i) {
+                 ids_data[i] = order[i % order.size()];
+             }
+-            ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_ids, n_tok);
+-            ggml_set_input(ids);
+-            outputs.emplace_back("mm_id", llama_lamq_build_mm_id(ctx, *w, input(n, n_ids, n_tok), ids));
++            x_ids = random(n * n_ids * n_tok);
+             if (n_ids > 1) {
+-                outputs.emplace_back("mm_id_shared", llama_lamq_build_mm_id(ctx, *w, input(n, 1, n_tok), ids));
++                x_tok = random(n * n_tok);
+             }
+         }
+-        for (auto & [_, t] : outputs) {
+-            ggml_set_output(t);
+-            ggml_build_forward_expand(gf, t);
+-        }
+ 
+-        ggml_backend_sched_reset(sched);
+-        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched, gf));
+-        for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
+-            ggml_tensor * node = ggml_graph_node(gf, i);
+-            if ((node->op == GGML_OP_LAMQ_MUL_MAT || node->op == GGML_OP_LAMQ_ROT) && ggml_backend_sched_get_tensor_backend(sched, node) != backends[0]) {
+-                n_off_device++;
++        // ids [id0, id0 + nid) of tokens [tok0, tok0 + ntok): the results [m, nid, ntok] of each case
++        const auto run = [&](int64_t tok0, int64_t ntok, int64_t id0, int64_t nid) {
++            ggml_init_params ip = { ggml_tensor_overhead() * 4096 + ggml_graph_overhead_custom(4096, false), nullptr, true };
++            ggml_context * ctx = ggml_init(ip);
++            ggml_cgraph *  gf  = ggml_new_graph_custom(ctx, 4096, false);
++
++            // before the graph is built: the store pins its lookup to the device of the slabs
++            ggml_backend_sched_reset(sched);
++
++            std::vector<std::pair<ggml_tensor *, std::vector<float>>> inputs;
++            const auto input = [&](std::vector<float> && v, int64_t d0, int64_t d1, int64_t d2) {
++                ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d0, d1, d2);
++                ggml_set_input(x);
++                inputs.emplace_back(x, std::move(v));
++                return x;
++            };
++
++            std::vector<ggml_tensor *> outs;
++            ggml_tensor *        ids = nullptr;
++            std::vector<int32_t> ids_part;
++            llama_lamq_lookups   lookups { sched, {} };
++            if (!experts) {
++                outs.push_back(llama_lamq_build_mm(ctx, *w, input(std::vector<float>(x_dense), n, n_tok, 1)));
++            } else {
++                std::vector<float> xi(n * nid * ntok), xt(n * ntok);
++                for (int64_t t = 0; t < ntok; ++t) {
++                    for (int64_t j = 0; j < nid; ++j) {
++                        ids_part.push_back(ids_data[(tok0 + t) * n_ids + id0 + j]);
++                        std::copy_n(x_ids.begin() + ((tok0 + t) * n_ids + id0 + j) * n, n, xi.begin() + (t * nid + j) * n);
++                    }
++                    if (n_ids > 1) {
++                        std::copy_n(x_tok.begin() + (tok0 + t) * n, n, xt.begin() + t * n);
++                    }
++                }
++                ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, nid, ntok);
++                ggml_set_input(ids);
++                outs.push_back(llama_lamq_build_mm_id(ctx, *w, input(std::move(xi), n, nid, ntok), ids, &lookups));
++                if (n_ids > 1) {
++                    // one activation per token; a piece of one id reads it as its own
++                    outs.push_back(llama_lamq_build_mm_id(ctx, *w, input(std::move(xt), n, 1, ntok), ids, &lookups));
++                }
++            }
++            for (ggml_tensor * t : outs) {
++                ggml_set_output(t);
++                ggml_build_forward_expand(gf, t);
++            }
++
++            GGML_ASSERT(ggml_backend_sched_alloc_graph(sched, gf));
++            for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
++                ggml_tensor * node = ggml_graph_node(gf, i);
++                // a store lookup on another backend than the slabs' would not reach the copy callback
++                const bool lookup = node->op == GGML_OP_GET_ROWS && strncmp(node->name, "lamq_store_get", 14) == 0;
++                if ((node->op == GGML_OP_LAMQ_MUL_MAT || node->op == GGML_OP_LAMQ_ROT || lookup) && ggml_backend_sched_get_tensor_backend(sched, node) != backends[0]) {
++                    n_off_device++;
++                }
++            }
++            for (auto & [x, v] : inputs) {
++                ggml_backend_tensor_set(x, v.data(), 0, ggml_nbytes(x));
++            }
++            if (ids) {
++                ggml_backend_tensor_set(ids, ids_part.data(), 0, ggml_nbytes(ids));
++            }
++            GGML_ASSERT(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
++
++            std::vector<std::vector<float>> res;
++            for (ggml_tensor * t : outs) {
++                res.push_back(get_f32(t));
++            }
++            ggml_free(ctx);
++            n_graphs++;
++            return res;
++        };
++
++        std::vector<std::pair<std::string, std::vector<float>>> outputs;
++        if (!experts) {
++            outputs.emplace_back("mm", run(0, n_tok, 0, 0)[0]);
++        } else {
++            outputs.emplace_back("mm_id", std::vector<float>());
++            if (n_ids > 1) {
++                outputs.emplace_back("mm_id_shared", std::vector<float>());
++            }
++            // the most experts one lookup of the store may select
++            const int64_t cap = w->store ? w->store->max_experts() : INT64_MAX;
++            const int64_t nid = std::min(n_ids, cap);
++            const int64_t ntok = nid < n_ids ? 1 : std::min(n_tok, cap / n_ids);
++            for (int64_t tok0 = 0; tok0 < n_tok; tok0 += ntok) {
++                for (int64_t id0 = 0; id0 < n_ids; id0 += nid) {
++                    const int64_t nt = std::min(ntok, n_tok - tok0), ni = std::min(nid, n_ids - id0);
++                    const auto res = run(tok0, nt, id0, ni);
++                    for (size_t k = 0; k < res.size(); ++k) {
++                        std::vector<float> & y = outputs[k].second;
++                        const int64_t m = (int64_t) res[k].size() / (ni * nt);
++                        y.resize(m * n_ids * n_tok);
++                        for (int64_t t = 0; t < nt; ++t) {
++                            std::copy_n(res[k].begin() + t * ni * m, ni * m, y.begin() + ((tok0 + t) * n_ids + id0) * m);
++                        }
++                    }
++                }
+             }
+         }
+-        for (auto & [x, v] : inputs) {
+-            ggml_backend_tensor_set(x, v.data(), 0, ggml_nbytes(x));
+-        }
+-        if (ids) {
+-            ggml_backend_tensor_set(ids, ids_data.data(), 0, ggml_nbytes(ids));
+-        }
+-        GGML_ASSERT(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+ 
+-        for (auto & [what, t] : outputs) {
+-            const std::vector<float> y = get_f32(t);
++        for (auto & [what, y] : outputs) {
+             fprintf(f_idx, "%s\t%s\t%zu\n", iw.name.c_str(), what.c_str(), y.size());
+             fwrite(y.data(), sizeof(float), y.size(), f_bin);
+             n_cases++;
+@@ -268,13 +365,21 @@ int main(int argc, char ** argv) {
+                 n_fail++;
+             }
+         }
+-        ggml_free(ctx);
+     }
+ 
+     fclose(f_idx);
+     fclose(f_bin);
+ 
+-    printf("sweep: %d dense matrices, %d expert weights, %d cases; %d host-decoded weights left out\n", n_dense, n_experts, n_cases, n_host);
++    printf("sweep: %d dense matrices, %d expert weights, %d cases in %d graphs; %d host-decoded weights left out%s\n", n_dense, n_experts, n_cases, n_graphs, n_host,
++            n_plain > 0 ? (", " + std::to_string(n_plain) + " plain float matrices (routers) left out").c_str() : "");
++    if (model->lamq.store) {
++        const auto st = model->lamq.store->get_stats();
++        printf("sweep: %s\n", model->lamq.store->stats_line().c_str());
++        if (st.hot_hits + st.cache_hits + st.misses != st.calls) {
++            printf("FAIL: the store's hits and misses do not add up to its calls\n");
++            n_fail++;
++        }
++    }
+     if (r_idx) {
+         printf("sweep: worst dense %.3e (%s), worst experts %.3e (%s), limit %.1e\n",
+                 worst[0], worst_name[0].c_str(), worst[1], worst_name[1].c_str(), tol);
+diff --git a/tools/lamq-logits/lamq-logits.cpp b/tools/lamq-logits/lamq-logits.cpp
+index 1df7257..d68ad2d 100644
+--- a/tools/lamq-logits/lamq-logits.cpp
++++ b/tools/lamq-logits/lamq-logits.cpp
+@@ -6,6 +6,7 @@
+ // --no-gpu leaves the GPU devices out altogether: with -ngl 0 alone llama.cpp still runs parts of the graph there.
+ // By default the sequence is one batch. With --decode-from K the first K tokens are one batch and the rest are
+ // decoded one token at a time, each on top of the cache the earlier ones left.
++// -ub N: the physical batch size. LAMQ split packs: --lamq-cache-mib N, --lamq-router-mode MODE.
+ 
+ #include "llama.h"
+ #include "ggml-backend.h"
+@@ -61,6 +62,9 @@ int main(int argc, char ** argv) {
+     int n_threads    = 4;
+     int n_ctx        = 0;
+     int decode_from  = -1;
++    int n_ubatch     = 0;
++    int cache_mib    = -1;
++    std::string router_mode;
+     bool no_gpu      = false;
+     std::string path_dump;
+ 
+@@ -100,13 +104,19 @@ int main(int argc, char ** argv) {
+             decode_from = atoi(next());
+         } else if (arg == "--dump") {
+             path_dump = next();
++        } else if (arg == "-ub") {
++            n_ubatch = atoi(next());
++        } else if (arg == "--lamq-cache-mib") {
++            cache_mib = atoi(next());
++        } else if (arg == "--lamq-router-mode") {
++            router_mode = next();
+         } else {
+             fprintf(stderr, "unknown argument %s\n", arg.c_str());
+             return 2;
+         }
+     }
+     if (path_model.empty() || path_out.empty() || tokens.empty()) {
+-        fprintf(stderr, "usage: %s -m model.gguf --tokens 1,2,3 -o logits.npy [-ngl N] [--no-gpu] [-t N] [-c N] [--decode-from K] [--dump prefix]\n", argv[0]);
++        fprintf(stderr, "usage: %s -m model.gguf --tokens 1,2,3 -o logits.npy [-ngl N] [--no-gpu] [-t N] [-c N] [--decode-from K] [--dump prefix] [-ub N] [--lamq-cache-mib N] [--lamq-router-mode MODE]\n", argv[0]);
+         return 2;
+     }
+ 
+@@ -118,7 +128,9 @@ int main(int argc, char ** argv) {
+     llama_backend_init();
+ 
+     llama_model_params mparams = llama_model_default_params();
+-    mparams.n_gpu_layers = no_gpu ? 0 : n_gpu_layers;
++    mparams.n_gpu_layers     = no_gpu ? 0 : n_gpu_layers;
++    mparams.lamq_cache_mib   = cache_mib;
++    mparams.lamq_router_mode = router_mode.empty() ? nullptr : router_mode.c_str();
+ 
+     ggml_backend_dev_t no_devices[] = { nullptr };
+     if (no_gpu) {
+@@ -134,7 +146,7 @@ int main(int argc, char ** argv) {
+     llama_context_params cparams = llama_context_default_params();
+     cparams.n_ctx           = n_ctx > 0 ? n_ctx : 256;
+     cparams.n_batch         = n_tokens;
+-    cparams.n_ubatch        = n_tokens;
++    cparams.n_ubatch        = n_ubatch > 0 ? n_ubatch : n_tokens;
+     cparams.n_threads       = n_threads;
+     cparams.n_threads_batch = n_threads;
+     cparams.no_perf         = true;
