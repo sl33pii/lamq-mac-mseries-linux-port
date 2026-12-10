@@ -21,8 +21,8 @@
 # (7) sweep through the store on the real pack: every packed weight and every expert of all 40 layers, the CPU
 #     (256 MiB cache) against Vulkan (default cache): < 1e-4, no packed op off the GPU.
 # (8) the real pack on Vulkan with an explicit -ngl and the default 1 GiB cache: loads, decodes 16 tokens (the
-#     prompt goes token by token, so the last layer of a prompt batch has no outputs), device memory under
-#     5000 MiB, the store's statistics add up and calls = 16 x lookups. The same for a few tokens on the CPU.
+#     prompt went token by token before M9a and is one batch with scratch slots since), device memory under
+#     5000 MiB, the store's statistics add up (calls = 16 x lookups without batch lookups, more with them). The same for a few tokens on the CPU.
 #     The text and the speed are printed, not gated (M8 checks correctness).
 # (9) the run-time guard for lookups that do not reach the store (Review M6, note 2) is live: with
 #     LLAMA_LAMQ_GUARD_TEST=1 (the guard expects one lookup more) the run aborts with the guard's message.
@@ -48,13 +48,21 @@ fail=0
 check() { if [ "$1" -eq 0 ]; then echo "PASS: $2"; else echo "FAIL: $2"; fail=1; fi; }
 free_gb() { df -BG --output=avail /home | tail -1 | tr -dc 0-9; }
 store() { grep -a "lamq store: lookups" "$1" | tail -1 | sed 's/.*lamq store: //'; }
-cnt() { store "$1" | sed -n "s/.*$2 = \([0-9]*\).*/\1/p"; }
-# adds_up <log> <what>: hot hits + cache hits + misses = calls = 16 x lookups
+# adds_up <log> <what>: hot hits + cache hits + misses = calls. Without batch lookups calls = 16 x lookups; a
+# batch lookup (M9a: a prompt batch, the sweep) carries more than 16 ids, so with them calls > 16 x lookups.
+# The counters are read from the part of the line before "; batches:", which has its own lookups and misses.
+cnt() { store "$1" | sed 's/; batches:.*//' | sed -n "s/.*$2 = \([0-9]*\).*/\1/p"; }
 adds_up() {
-    local c h k m l
+    local c h k m l b ok
     l="$(cnt "$1" lookups)"; c="$(cnt "$1" calls)"; h="$(cnt "$1" "hot hits")"; k="$(cnt "$1" "cache hits")"; m="$(cnt "$1" misses)"
-    [ -n "$c" ] && [ "$c" -gt 0 ] && [ $((h + k + m)) -eq "$c" ] && [ $((16 * l)) -eq "$c" ]
-    check $? "$2 store: hot hits ${h:-?} + cache hits ${k:-?} + misses ${m:-?} = calls ${c:-?} = 16 x lookups ${l:-?}"
+    b="$(store "$1" | sed -n 's/.*; batches: lookups = \([0-9]*\).*/\1/p')"; b="${b:-0}"
+    ok=1
+    if [ -n "$c" ] && [ "$c" -gt 0 ] && [ $((h + k + m)) -eq "$c" ]; then
+        if [ "$b" -eq 0 ]; then [ $((16 * l)) -eq "$c" ] && ok=0
+        else [ "$b" -le "$l" ] && [ $((16 * (l - b))) -lt "$c" ] && [ $((16 * l)) -lt "$c" ] && ok=0; fi
+    fi
+    if [ "$b" -eq 0 ]; then check $ok "$2 store: hot hits ${h:-?} + cache hits ${k:-?} + misses ${m:-?} = calls ${c:-?} = 16 x lookups ${l:-?}"
+    else check $ok "$2 store: hot hits ${h:-?} + cache hits ${k:-?} + misses ${m:-?} = calls ${c:-?} > 16 x lookups ${l:-?} ($b of them batch lookups)"; fi
 }
 temp() { sensors macsmc_hwmon-isa-0000 2>/dev/null | grep Tp0 | awk '{print $4}' | tr -d '+°C' | sort -n | tail -1; }
 
