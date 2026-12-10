@@ -78,7 +78,7 @@ Gates, disk and RAM use for each milestone are in PLAN.md. Effort is in working 
 | P | Port plan (PLAN.md) | — | PASS | — | — | Planner done 2026-12-10 |
 | 0 | Workspace, baseline, references | 0.5 | PASS | `lamq-vulkan` @ 0bc838c (no llama.cpp change); files in `port/tools`, `port/tests` | PASS (2026-12-10, round 1): gate re-run passes, both gate deviations accepted | Reviewed together with M1. Gate log `logs/m0_gate.log` |
 | 1 | Packed mat-vec, CPU | 1.5 | PASS-with-notes | `lamq-vulkan` d2342bb | PASS-with-notes (2026-12-10, round 1): gate re-run reproduces every number; no blocking issue; notes in "Review M0+M1" | Gate log `logs/m1_gate.log` |
-| 2 | Packed mat-vec, Vulkan | 2 | REVIEW | `lamq-vulkan` ad7fe8d; port dir `main` 612172b | | Gate log `logs/m2_gate.log`; M1 re-run `logs/m2_gate_m1_rerun.log` |
+| 2 | Packed mat-vec, Vulkan | 2 | PASS-with-notes | `lamq-vulkan` ad7fe8d; port dir `main` 612172b | PASS-with-notes (2026-12-10, round 1): gate re-run reproduces every number; non-zero offsets and all 12 shader variants checked separately; no blocking issue; notes in "Review M2" | Gate log `logs/m2_gate.log`; M1 re-run `logs/m2_gate_m1_rerun.log` |
 | 3 | Rotations, adapters, graph hooks | 1.5 | TODO | | | |
 | 4 | Inkling synthetic pack end to end | 3 | TODO | | | |
 | 5 | Qwen4 synthetic whole pack | 4 | TODO | | | Likely to overrun; tests the stock qwen4exp ops on Vulkan |
@@ -166,11 +166,35 @@ Non-blocking notes (address only if cheap):
 
 Smaller remarks: the CPU op decodes through a per-element F16/F32 branch and is scalar, which is fine for a fallback (PLAN defers NEON); `llama-cli --version` reports commit 0bc838c until the next CMake run; "Next step" listed two delete candidates that the log says are already gone (corrected below).
 
+**Review M2** (reviewer, 2026-12-10, round 1). Verdict: **PASS-with-notes.**
+
+Blocking issues: none.
+
+What was re-run (existing binaries, no rebuild, under `CPUQuota=200%`, `MemoryMax=5G`, `MemorySwapMax=0`):
+- `tests/gate_m2.sh`: PASS. 31/31 cases on Vulkan0, worst relative error against the CPU op 3.76e-07; every non-timing line equals `logs/m2_gate.log`. rtr2 24,576 × 2,304, T = 1: 59.3 G weights/s (logged 58.3; gate 30).
+- `tests/gate_m1.sh`: PASS, 31/31, identical to `logs/m2_gate_m1_rerun.log`.
+- **No CPU fallback.** The test computes the graph on the Vulkan backend alone (`ggml_backend_graph_compute`, no scheduler), after `supports_op` returned true for every op. The results differ from the CPU's in the last bits, and a change made only to the Vulkan run's inputs shows up in its output (next point).
+- **Negative check** on a temporary copy of `test-lamq-ops.cpp` in `/tmp` that perturbs the inputs of the Vulkan run only: one flipped code bit, two swapped ids in the third token, or x scaled by 1 + 3e-4 each fail all 31 cases with exit 1 (worst 7.4e-02, 1.6, 3.0e-04). x scaled by 1 + 3e-5 passes with 3.03e-05, so the threshold is where the gate says.
+- **Non-zero offsets** (the executor's first gap), with a scratch program in `/tmp` linked against the built libraries: 8 formats (rtr1, rtr3, ht2, ht3, lm4, lm5, lm6, lm8; m = 33–51, so partial row blocks), with no ids, ids with a shared x, and ids with one x per id, T = 3, 5 slots. Every input was a view into a padded arena, so that all five source offsets were non-zero at once (`codes_offset` 1–3 words, `x_offset` 3, `scales_offset` 5 or 1, `table_offset` 1, `ids_offset` 2). All 2 × 2 table and scale types were run: 192 Vulkan runs, all 12 pipeline variants, worst error against the CPU 2.1e-07. The offset handling is correct. `d_offset` stays 0: the op's result is never a view.
+- Shader and dispatch read through for partial row blocks, id indexing with T ≥ 2, the zero path of negative ids, and the f16/f32 variants: nothing wrong found. The CPU op and the shader agree that an id outside [0, slots) gives zeros.
+- Hard rules hold: nothing pushed (`lamq-vulkan` has no upstream and is in no remote ref; the port dir has no remote), no attribution in the three new commits or their diffs, `master` in `~/src/llama.cpp` still 0bc838c, nothing in `~/src/lookatmyquant` changed since before M2, 62 GB free. Peak temperature during the review: 64.7 °C.
+
+Non-blocking notes (address only if cheap):
+1. **Byte codes at an offset that is not a multiple of 4 abort instead of falling back.** `ggml_vk_lamq_mul_mat_supported` (`ggml-vulkan.cpp:8517`) does not look at the offset, so `supports_op` says yes and the dispatch then hits `GGML_ASSERT(get_misalign_bytes(ctx, codes) % 4 == 0)` (`ggml-vulkan.cpp:8605`; reproduced with an lm8 view 2 bytes in). Whole tensors are safe, because the allocator aligns them to 16 bytes, and so are views that start on a row (rows are whole words). It only bites if the M4 or M6 loader makes byte-code views at arbitrary byte ranges of one blob. Either keep code tensors (or slot views) on 4-byte boundaries, or make `supports_op` refuse the case, as `MUL_MAT` does at `ggml-vulkan.cpp:17954`. Word codes at such an offset hit upstream's own assert (`ggml-vulkan.cpp:295`), like any other tensor.
+2. **The gate exercises 3 of the 12 pipeline variants** (rtr and ht with an f16 table, lm with an f32 table, scales always f16) and never a non-zero `*_offset`. Both passed in the scratch run above, which is not kept. If M3 touches `test-lamq-ops.cpp` anyway, add one case with f32 scales and view inputs (a view of a padded tensor is two lines per input).
+3. **Result columns are limited to 65,535** (`maxComputeWorkGroupCount[1]`; n_ids × T with ids). Beyond that the op goes to the CPU, silently and correctly. Long prefill batches with 8 ids per token reach it at T = 8,192. M9 should know this when it measures prefill.
+4. **One codes tensor must stay under 4 GiB** (`maxStorageBufferRange` here is 4 GiB − 1; the shader indexes words with 32 bits, good for 16 GiB). The 1–2 GiB expert slot cache planned for M6 fits; `ggml_vk_lamq_mul_mat_supported` does not check the range itself.
+5. On any failed case the summary line prints "all ops on the backend: see above", including failures that are not about support. The gate script greps for "not supported", so the gate is unaffected.
+
+Smaller remarks: only subgroup size 32 can be tried on this machine, and the pipelines are only created with full subgroups and `subgroupAdd`, which is the right guard; the negative-id path writes zeros from lanes 0–3, so it needs a subgroup of at least 4; the bench times `graph_compute` + `synchronize`, and the times scale with format and size as real work would (ht3 1.29 ms, ht2 0.42 ms for the same shape). `~/src/llama.cpp` has an untracked file `COMMIT` dated 2026-12-09 22:01, older than the port. The offset test's deliberate abort left one 1 MB core dump in systemd-coredump.
+
 **Heat.** `cmake --build -j 4` at `CPUQuota=400%` pushed Tp0b to 97–107 °C within minutes (peak 106.6 °C, one sample; four of 44 samples above 95 °C over the whole run). Throttling the scope to 200% brought it to 75–85 °C. Full rebuilds after a `ggml.h` change should use `-j 3` / `CPUQuota=300%` or less: that run stayed at 90–96 °C with one 98.9 °C sample. Temperature samples: `logs/temps.log`.
 
 **Disk.** `df` showed 47 GB free at the start of the run and 62 GB twenty minutes later. The executor deleted nothing; something else freed about 15 GB.
 
 ## Log (newest first)
+
+- 2026-12-10: Reviewer finished M2, round 1: **PASS-with-notes**, no blocking issues. `gate_m2.sh` and `gate_m1.sh` re-run with the existing binaries and pass with the executor's numbers (31/31 on Vulkan0, worst 3.76e-07 against the CPU op; rtr2 59.3 G weights/s). A negative check confirmed the Vulkan-vs-CPU comparison is live at 1e-4. A scratch test with every input at a non-zero offset passed for all 12 shader variants (worst 2.1e-07). Hard rules hold; 62 GB free; peak 64.7 °C. Five notes under "Review M2"; the one that matters for M4–M6 is that byte codes must sit on 4-byte boundaries. Next: executor on M3.
 
 - 2026-12-10: Executor finished M2, gate passes (`logs/m2_gate.log`): 31/31 cases on Vulkan0 within 3.76e-07 of the CPU op (tolerance 1e-4), no CPU fallback, rtr2 24,576 × 2,304 at 58.3 G weights/s (gate 30). `gate_m1.sh` re-run passes, 31/31, worst 3.56e-07. llama.cpp `lamq-vulkan` at ad7fe8d. Review notes 1, 2 and 4 from M0+M1 folded in. /home has 62 GB free; peak 82.8 °C during the build.
 
@@ -186,6 +210,6 @@ Smaller remarks: the CPU op decodes through a per-element F16/F32 branch and is 
 
 ## Next step
 
-**Reviewer checks M2** (packed mat-vec on Vulkan): llama.cpp `lamq-vulkan` d2342bb..ad7fe8d, and the port dir's M2 commit. Cheap re-runs: `tests/gate_m2.sh` (about a minute, GPU) and `tests/gate_m1.sh`. M2 is the first working kernel, so tell the user when it passes. Then the executor takes M3 (rotations, adapters, graph hooks).
+**Executor takes M3** (rotations, adapters, graph hooks; PLAN.md §M3), on llama.cpp `lamq-vulkan` from ad7fe8d. M2 passed review with notes, and it is the first working kernel, so tell the user. Notes 1 and 2 of "Review M2" are cheap to fold into M3: refuse (or avoid) byte codes off a 4-byte boundary, and add one test case with f32 scales and view inputs. Builds follow the hard rule: `tools/build.sh 2` for a full build.
 
 Before M7 (18.56 GB download), check `df -h /home`. Free space is 62 GB now, which leaves about 43 GB afterwards, above the 25 GB floor.
