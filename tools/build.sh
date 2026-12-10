@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the llama.cpp worktree under a CPU and memory cap, logging the hottest Tp0* sensor every 10 s
-# to logs/temps.log. Above 95 C the build is throttled to one core until it is back under 85 C.
+# to logs/temps.log. Above 88 C the build is throttled to one core until it is back under 78 C.
 #
 # usage: build.sh <jobs: 2 for a full build, 3 for an incremental one> [targets...]
 set -u
@@ -17,10 +17,10 @@ temp() { sensors macsmc_hwmon-isa-0000 | awk '/Tp0/ { gsub(/[+°C]/, "", $4); if
     while sleep 10; do
         t="$(temp)"
         echo "$(date +%H:%M:%S) $t" >> "$PORT/logs/temps.log"
-        if [ "${t%.*}" -ge 95 ] && [ $throttled -eq 0 ]; then
+        if [ "${t%.*}" -ge 88 ] && [ $throttled -eq 0 ]; then
             systemctl --user set-property --runtime "$UNIT.scope" CPUQuota=100% && throttled=1
             echo "$(date +%H:%M:%S) throttled to 100%" >> "$PORT/logs/temps.log"
-        elif [ "${t%.*}" -lt 85 ] && [ $throttled -eq 1 ]; then
+        elif [ "${t%.*}" -lt 78 ] && [ $throttled -eq 1 ]; then
             systemctl --user set-property --runtime "$UNIT.scope" CPUQuota="$QUOTA%" && throttled=0
         fi
     done
