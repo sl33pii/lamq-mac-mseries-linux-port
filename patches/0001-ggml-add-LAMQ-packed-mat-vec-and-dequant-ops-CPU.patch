@@ -1,0 +1,810 @@
+From d2342bb8c0eb2a313cab13dead537d4d1b0fd79e Mon Sep 17 00:00:00 2001
+From: sl33pii <45739759+sl33pii@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 00:16:39 -0300
+Subject: [PATCH 1/2] ggml: add LAMQ packed mat-vec and dequant ops (CPU)
+
+GGML_OP_LAMQ_MUL_MAT multiplies activations by a LookAtMyQuant packed matrix
+(row trellis rtr, hashed trellis ht, Lloyd-Max lm), optionally selecting
+slots by id. GGML_OP_LAMQ_DEQUANT decodes packed rows to dense f32.
+Scalar CPU implementation only. test-lamq-ops checks both against golden
+vectors from the reference decoders.
+---
+ ggml/include/ggml.h            |  60 ++++++++
+ ggml/src/ggml-backend-meta.cpp |   4 +-
+ ggml/src/ggml-cpu/ggml-cpu.c   |  15 ++
+ ggml/src/ggml-cpu/ops.cpp      | 196 +++++++++++++++++++++++++
+ ggml/src/ggml-cpu/ops.h        |   2 +
+ ggml/src/ggml.c                | 123 +++++++++++++++-
+ tests/CMakeLists.txt           |   3 +
+ tests/test-lamq-ops.cpp        | 253 +++++++++++++++++++++++++++++++++
+ 8 files changed, 653 insertions(+), 3 deletions(-)
+ create mode 100644 tests/test-lamq-ops.cpp
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index f1a3b11..c6a4b58 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -415,6 +415,8 @@ extern "C" {
+         GGML_OP_DSV4_HC_PRE,
+         GGML_OP_DSV4_HC_POST,
+         GGML_OP_TOP_K_MASK,
++        GGML_OP_LAMQ_MUL_MAT,
++        GGML_OP_LAMQ_DEQUANT,
+ 
+         GGML_OP_UNARY,
+ 
+@@ -2598,6 +2600,64 @@ extern "C" {
+             struct ggml_tensor  * blocks,
+             struct ggml_tensor  * extra);
+ 
++    // LookAtMyQuant (LAMQ) packed matrices
++    //
++    // A packed matrix is stored row by row. A row decodes to n weights, each a table value times the row's scale:
++    //  - RTR: bitshift trellis with 12-bit states, k bits per weight. A row is a little-endian stream of
++    //         n*k/32 32-bit words; the state of column j is the 12 bits at bit offset (n-1-j)*k, with zeros past
++    //         the row end. The state indexes a table of 4096 values.
++    //  - HT:  the same stream, but a state emits g weights and consumes k*g bits. The state of group j
++    //         (columns j*g .. j*g+g-1) is at bit offset (n-(j+1)*g)*k, and row
++    //         (state * 0x9E3779B1 mod 2^32) >> (32 - log2_K) of the table [g, 2^log2_K] holds its weights.
++    //  - LM:  one k-bit index per weight into a table of 2^k levels. k = 8: a byte each; k = 4: two per byte, low
++    //         nibble first; k = 6: four in three bytes; k = 5: a 5-bit stream in 32-bit words, ceil(n*5/32) per row.
++
++    enum ggml_lamq_kind {
++        GGML_LAMQ_KIND_RTR = 0,
++        GGML_LAMQ_KIND_HT  = 1,
++        GGML_LAMQ_KIND_LM  = 2,
++    };
++
++    struct ggml_lamq_format {
++        enum ggml_lamq_kind kind;
++        int32_t             k;      // bits per weight
++        int32_t             g;      // weights per table row (1 for RTR and LM)
++        int32_t             log2_K; // the table has 2^log2_K rows (12 for RTR, k for LM)
++    };
++
++    #define GGML_LAMQ_HASH_MULT 0x9E3779B1u
++
++    // bytes of one packed row of n weights
++    GGML_API size_t ggml_lamq_row_size(struct ggml_lamq_format fmt, int64_t n);
++
++    // codes:  [row_size, m] or [row_size, m, n_slots], i32 (RTR, HT, LM with k = 5) or i8 (other LM), opaque
++    // x:      [n, n_tokens] f32; with ids also [n, n_ids, n_tokens], one activation per id
++    // scales: [m] or [m, n_slots] f16 or f32, one per row
++    // table:  [g, 2^log2_K] f16 or f32
++    // ids:    [n_ids, n_tokens] i32, can be NULL: the slot each result column multiplies with
++    // res:    [m, n_tokens] f32, or [m, n_ids, n_tokens] with ids
++    //
++    // res = W x, where W[r, :] is the decoded row r (of slot ids[i, t]). A negative id gives zeros.
++    //
++    GGML_API struct ggml_tensor * ggml_lamq_mul_mat(
++            struct ggml_context   * ctx,
++            struct ggml_tensor    * codes,
++            struct ggml_tensor    * x,
++            struct ggml_tensor    * scales,
++            struct ggml_tensor    * table,
++            struct ggml_tensor    * ids,
++            struct ggml_lamq_format fmt);
++
++    // decode packed rows to dense weights
++    // res: [n, m] or [n, m, n_slots] f32, the layout ggml_mul_mat takes
++    GGML_API struct ggml_tensor * ggml_lamq_dequant(
++            struct ggml_context   * ctx,
++            struct ggml_tensor    * codes,
++            struct ggml_tensor    * scales,
++            struct ggml_tensor    * table,
++            struct ggml_lamq_format fmt,
++            int64_t                 n);
++
+     // custom operators
+ 
+     typedef void (*ggml_custom1_op_t)(struct ggml_tensor * dst , const struct ggml_tensor * a, int ith, int nth, void * userdata);
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 815488f..c4f0d8f 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -1191,7 +1191,9 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+             case GGML_OP_DSV4_HC_COMB:
+             case GGML_OP_DSV4_HC_PRE:
+             case GGML_OP_DSV4_HC_POST:
+-            case GGML_OP_TOP_K_MASK: {
++            case GGML_OP_TOP_K_MASK:
++            case GGML_OP_LAMQ_MUL_MAT:
++            case GGML_OP_LAMQ_DEQUANT: {
+                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+             } break;
+             case GGML_OP_UNARY: {
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 2dcb345..c379b6e 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2263,6 +2263,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+             {
+                 ggml_compute_forward_top_k_mask(params, tensor);
+             } break;
++        case GGML_OP_LAMQ_MUL_MAT:
++            {
++                ggml_compute_forward_lamq_mul_mat(params, tensor);
++            } break;
++        case GGML_OP_LAMQ_DEQUANT:
++            {
++                ggml_compute_forward_lamq_dequant(params, tensor);
++            } break;
+         case GGML_OP_MAP_CUSTOM1:
+             {
+                 ggml_compute_forward_map_custom1(params, tensor);
+@@ -2446,6 +2454,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+         case GGML_OP_DSV4_HC_PRE:
+         case GGML_OP_DSV4_HC_POST:
+         case GGML_OP_TOP_K_MASK:
++        case GGML_OP_LAMQ_MUL_MAT:
++        case GGML_OP_LAMQ_DEQUANT:
+             {
+                 n_tasks = n_threads;
+             } break;
+@@ -3186,6 +3196,11 @@ struct ggml_cplan ggml_graph_plan(
+                         const int64_t per_thread = S_v + (K > 1 || keep ? S_v * S_v : 0);
+                         cur = per_thread * sizeof(float) * n_tasks;
+                     } break;
++                case GGML_OP_LAMQ_MUL_MAT:
++                    {
++                        // one decoded row per thread
++                        cur = sizeof(float) * (node->src[1]->ne[0] + CACHE_LINE_SIZE_F32) * n_tasks;
++                    } break;
+                 case GGML_OP_COUNT:
+                     {
+                         GGML_ABORT("fatal error");
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 07480c6..a1363f6 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -11960,6 +11960,202 @@ void ggml_compute_forward_top_k_mask(
+     }
+ }
+ 
++// ggml_compute_forward_lamq_mul_mat, ggml_compute_forward_lamq_dequant
++
++struct lamq_table {
++    const void * data;
++    bool         f16;
++
++    float operator[](int64_t i) const {
++        return f16 ? GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *) data)[i]) : ((const float *) data)[i];
++    }
++};
++
++static lamq_table lamq_get_table(const ggml_tensor * t) {
++    GGML_ASSERT(t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_F32);
++    GGML_ASSERT(ggml_is_contiguous(t));
++    return { t->data, t->type == GGML_TYPE_F16 };
++}
++
++// decode one packed row to n weights: out[j] = table[index of j] * scale, computed in float32
++static void lamq_decode_row(
++        const ggml_lamq_format & fmt,
++        const void *             row,
++        const int64_t            n,
++        const lamq_table &       table,
++        const float              scale,
++        float *                  out) {
++    const int k = fmt.k;
++
++    if (fmt.kind == GGML_LAMQ_KIND_LM) {
++        const uint8_t * b = (const uint8_t *) row;
++        switch (k) {
++            case 8:
++                for (int64_t j = 0; j < n; j++) {
++                    out[j] = table[b[j]] * scale;
++                }
++                break;
++            case 4:
++                for (int64_t j = 0; j < n; j++) {
++                    out[j] = table[(b[j >> 1] >> (4 * (j & 1))) & 15] * scale;
++                }
++                break;
++            case 6:
++                // 4 indices in 3 bytes
++                for (int64_t j = 0; j < n; j += 4) {
++                    const uint8_t * t = b + 3 * (j >> 2);
++                    const uint32_t  v = t[0] | (t[1] << 8) | (t[2] << 16);
++                    for (int64_t i = 0; i < 4 && j + i < n; i++) {
++                        out[j + i] = table[(v >> (6 * i)) & 63] * scale;
++                    }
++                }
++                break;
++            case 5: {
++                // 5-bit stream in little-endian 32-bit words, first weight in the low bits
++                const uint32_t * w     = (const uint32_t *) row;
++                const int64_t    words = (n * 5 + 31) / 32;
++                for (int64_t j = 0; j < n; j++) {
++                    const int64_t bp  = j * 5;
++                    const int64_t wi  = bp >> 5;
++                    uint64_t      two = w[wi];
++                    if (wi + 1 < words) {
++                        two |= (uint64_t) w[wi + 1] << 32;
++                    }
++                    out[j] = table[(two >> (bp & 31)) & 31] * scale;
++                }
++            } break;
++            default:
++                GGML_ABORT("unsupported lm width");
++        }
++        return;
++    }
++
++    // bitshift trellis, 12-bit states: the state of the last column sits in the low bits of the row,
++    // states of the first columns read past the row end, where the stream is zero
++    const uint32_t * w      = (const uint32_t *) row;
++    const int64_t    words  = n * k / 32;
++    const int        g      = fmt.g;
++    const bool       hashed = fmt.kind == GGML_LAMQ_KIND_HT;
++    const int        shift  = 32 - fmt.log2_K;
++
++    for (int64_t j = 0; j < n / g; j++) {
++        const int64_t bp  = (n - (j + 1) * g) * k;
++        const int64_t wi  = bp >> 5;
++        uint64_t      two = w[wi];
++        if (wi + 1 < words) {
++            two |= (uint64_t) w[wi + 1] << 32;
++        }
++        const uint32_t state = (two >> (bp & 31)) & 4095;
++        const uint32_t idx   = hashed ? (state * GGML_LAMQ_HASH_MULT) >> shift : state;
++        for (int i = 0; i < g; i++) {
++            out[j * g + i] = table[(int64_t) idx * g + i] * scale;
++        }
++    }
++}
++
++static ggml_lamq_format lamq_get_format(const ggml_tensor * dst) {
++    ggml_lamq_format fmt;
++    fmt.kind   = (enum ggml_lamq_kind) ggml_get_op_params_i32(dst, 0);
++    fmt.k      = ggml_get_op_params_i32(dst, 1);
++    fmt.g      = ggml_get_op_params_i32(dst, 2);
++    fmt.log2_K = ggml_get_op_params_i32(dst, 3);
++    return fmt;
++}
++
++void ggml_compute_forward_lamq_mul_mat(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const ggml_tensor * codes  = dst->src[0];
++    const ggml_tensor * x      = dst->src[1];
++    const ggml_tensor * scales = dst->src[2];
++    const ggml_tensor * ids    = dst->src[4];
++
++    const ggml_lamq_format fmt   = lamq_get_format(dst);
++    const lamq_table       table = lamq_get_table(dst->src[3]);
++    const lamq_table       scale = lamq_get_table(scales);
++
++    GGML_ASSERT(x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(ggml_is_contiguous(codes) && ggml_is_contiguous(x) && ggml_is_contiguous(dst));
++    GGML_ASSERT(!ids || ggml_is_contiguous(ids));
++
++    const int64_t n       = x->ne[0];
++    const int64_t m       = codes->ne[1];
++    const int64_t n_slots = codes->ne[2];
++    const size_t  row_nb  = codes->nb[1];
++
++    // one activation column and one result column per pair
++    //   no ids: a pair per token, all of slot 0
++    //   ids:    a pair per (id, token); x has one column per pair, or one per token shared by its ids
++    const int64_t n_ids    = ids ? ids->ne[0] : 1;
++    const int64_t n_pairs  = dst->ne[1] * dst->ne[2];
++    const bool    x_per_id = !ids || (x->ne[1] == n_ids && x->ne[2] == ids->ne[1]);
++
++    const int ith = params->ith;
++    const int nth = params->nth;
++
++    const int64_t ir0 = (m * ith) / nth;
++    const int64_t ir1 = (m * (ith + 1)) / nth;
++
++    float * w = (float *) params->wdata + ith * (n + CACHE_LINE_SIZE_F32);
++
++    const float *   x_data   = (const float *) x->data;
++    float *         dst_data = (float *) dst->data;
++    const int32_t * id_data  = ids ? (const int32_t *) ids->data : nullptr;
++
++    if (ids) {
++        // rows of ids outside [0, n_slots) stay zero
++        for (int64_t p = 0; p < n_pairs; p++) {
++            memset(dst_data + p * m + ir0, 0, (ir1 - ir0) * sizeof(float));
++        }
++    }
++
++    for (int64_t s = 0; s < n_slots; s++) {
++        bool used = !ids;
++        for (int64_t p = 0; p < n_pairs && !used; p++) {
++            used = id_data[p] == s;
++        }
++        if (!used) {
++            continue;
++        }
++        for (int64_t r = ir0; r < ir1; r++) {
++            const char * row = (const char *) codes->data + (s * m + r) * row_nb;
++            lamq_decode_row(fmt, row, n, table, scale[s * m + r], w);
++            for (int64_t p = 0; p < n_pairs; p++) {
++                if (ids && id_data[p] != s) {
++                    continue;
++                }
++                const float * xp = x_data + (x_per_id ? p : p / n_ids) * n;
++                ggml_vec_dot_f32((int) n, dst_data + p * m + r, 0, w, 0, xp, 0, 1);
++            }
++        }
++    }
++}
++
++void ggml_compute_forward_lamq_dequant(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const ggml_tensor * codes  = dst->src[0];
++    const ggml_tensor * scales = dst->src[1];
++
++    const ggml_lamq_format fmt   = lamq_get_format(dst);
++    const lamq_table       table = lamq_get_table(dst->src[2]);
++    const lamq_table       scale = lamq_get_table(scales);
++
++    GGML_ASSERT(dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(ggml_is_contiguous(codes) && ggml_is_contiguous(dst));
++
++    const int64_t n      = dst->ne[0];
++    const int64_t n_rows = codes->ne[1] * codes->ne[2];
++    const size_t  row_nb = codes->nb[1];
++
++    const int64_t ir0 = (n_rows * params->ith) / params->nth;
++    const int64_t ir1 = (n_rows * (params->ith + 1)) / params->nth;
++
++    for (int64_t r = ir0; r < ir1; r++) {
++        lamq_decode_row(fmt, (const char *) codes->data + r * row_nb, n, table, scale[r], (float *) dst->data + r * n);
++    }
++}
++
+ // ggml_compute_forward_rwkv_wkv7
+ 
+ static void ggml_compute_forward_rwkv_wkv7_f32(
+diff --git a/ggml/src/ggml-cpu/ops.h b/ggml/src/ggml-cpu/ops.h
+index 22017df..29499cc 100644
+--- a/ggml/src/ggml-cpu/ops.h
++++ b/ggml/src/ggml-cpu/ops.h
+@@ -109,6 +109,8 @@ void ggml_compute_forward_dsv4_hc_comb(const struct ggml_compute_params * params
+ void ggml_compute_forward_dsv4_hc_pre(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_dsv4_hc_post(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_top_k_mask(const struct ggml_compute_params * params, struct ggml_tensor * dst);
++void ggml_compute_forward_lamq_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst);
++void ggml_compute_forward_lamq_dequant(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_map_custom1(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_map_custom2(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_map_custom3(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 466f8cc..a3ced6c 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1099,6 +1099,8 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "DSV4_HC_PRE",
+     "DSV4_HC_POST",
+     "TOP_K_MASK",
++    "LAMQ_MUL_MAT",
++    "LAMQ_DEQUANT",
+ 
+     "UNARY",
+ 
+@@ -1120,7 +1122,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "SIGMOID_BACK",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
++static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+ 
+ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "none",
+@@ -1216,6 +1218,8 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "dsv4_hc_pre(x, weights)",
+     "dsv4_hc_post(x, residual, post, comb)",
+     "top_k_mask(mask, top_k, score, blocks, extra)",
++    "lamq_mul_mat(codes, x, scales, table, ids)",
++    "lamq_dequant(codes, scales, table)",
+ 
+     "unary(x)",
+ 
+@@ -1237,7 +1241,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "sigmoid_back(x)",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
++static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+ 
+ static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
+ 
+@@ -6876,6 +6880,121 @@ struct ggml_tensor * ggml_top_k_mask(
+     return result;
+ }
+ 
++// ggml_lamq_mul_mat, ggml_lamq_dequant
++
++size_t ggml_lamq_row_size(struct ggml_lamq_format fmt, int64_t n) {
++    if (fmt.kind == GGML_LAMQ_KIND_LM && fmt.k != 5) {
++        return (size_t) (n * fmt.k / 8);
++    }
++    return (size_t) ((n * fmt.k + 31) / 32 * 4);
++}
++
++static void ggml_lamq_check(
++        const struct ggml_tensor * codes,
++        const struct ggml_tensor * scales,
++        const struct ggml_tensor * table,
++        struct ggml_lamq_format    fmt,
++        int64_t                    n) {
++    switch (fmt.kind) {
++        case GGML_LAMQ_KIND_RTR:
++            GGML_ASSERT(fmt.g == 1 && fmt.log2_K == 12);
++            GGML_ASSERT(fmt.k >= 1 && fmt.k <= 12 && (n * fmt.k) % 32 == 0);
++            GGML_ASSERT(codes->type == GGML_TYPE_I32);
++            break;
++        case GGML_LAMQ_KIND_HT:
++            GGML_ASSERT(fmt.g >= 1 && n % fmt.g == 0 && fmt.log2_K >= 1 && fmt.log2_K <= 31);
++            GGML_ASSERT(fmt.k >= 1 && fmt.k * fmt.g <= 12 && (n * fmt.k) % 32 == 0);
++            GGML_ASSERT(codes->type == GGML_TYPE_I32);
++            break;
++        case GGML_LAMQ_KIND_LM:
++            GGML_ASSERT(fmt.g == 1 && fmt.log2_K == fmt.k);
++            GGML_ASSERT(fmt.k == 4 || fmt.k == 5 || fmt.k == 6 || fmt.k == 8);
++            GGML_ASSERT((n * fmt.k) % 8 == 0 || fmt.k == 5);
++            GGML_ASSERT(codes->type == (fmt.k == 5 ? GGML_TYPE_I32 : GGML_TYPE_I8));
++            break;
++        default:
++            GGML_ABORT("invalid lamq kind");
++    }
++
++    GGML_ASSERT(codes->ne[0] * ggml_type_size(codes->type) == ggml_lamq_row_size(fmt, n));
++    GGML_ASSERT(codes->ne[3] == 1);
++
++    GGML_ASSERT(scales->type == GGML_TYPE_F16 || scales->type == GGML_TYPE_F32);
++    GGML_ASSERT(scales->ne[0] == codes->ne[1] && scales->ne[1] == codes->ne[2] && scales->ne[2] == 1 && scales->ne[3] == 1);
++
++    GGML_ASSERT(table->type == GGML_TYPE_F16 || table->type == GGML_TYPE_F32);
++    GGML_ASSERT(ggml_nelements(table) == ((int64_t) fmt.g << fmt.log2_K));
++}
++
++static void ggml_lamq_set_format(struct ggml_tensor * result, struct ggml_lamq_format fmt) {
++    ggml_set_op_params_i32(result, 0, (int32_t) fmt.kind);
++    ggml_set_op_params_i32(result, 1, fmt.k);
++    ggml_set_op_params_i32(result, 2, fmt.g);
++    ggml_set_op_params_i32(result, 3, fmt.log2_K);
++}
++
++struct ggml_tensor * ggml_lamq_mul_mat(
++        struct ggml_context   * ctx,
++        struct ggml_tensor    * codes,
++        struct ggml_tensor    * x,
++        struct ggml_tensor    * scales,
++        struct ggml_tensor    * table,
++        struct ggml_tensor    * ids,
++        struct ggml_lamq_format fmt) {
++    const int64_t n = x->ne[0];
++    const int64_t m = codes->ne[1];
++
++    ggml_lamq_check(codes, scales, table, fmt, n);
++    GGML_ASSERT(x->type == GGML_TYPE_F32);
++    GGML_ASSERT(x->ne[3] == 1);
++
++    struct ggml_tensor * result;
++    if (ids) {
++        GGML_ASSERT(ids->type == GGML_TYPE_I32);
++        GGML_ASSERT(ids->ne[2] == 1 && ids->ne[3] == 1);
++        // one activation per token, shared by its ids, or one per (id, token)
++        GGML_ASSERT((x->ne[1] == ids->ne[1] && x->ne[2] == 1) ||
++                    (x->ne[1] == ids->ne[0] && x->ne[2] == ids->ne[1]));
++        result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, m, ids->ne[0], ids->ne[1]);
++    } else {
++        GGML_ASSERT(codes->ne[2] == 1);
++        GGML_ASSERT(x->ne[2] == 1);
++        result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, x->ne[1]);
++    }
++
++    ggml_lamq_set_format(result, fmt);
++
++    result->op     = GGML_OP_LAMQ_MUL_MAT;
++    result->src[0] = codes;
++    result->src[1] = x;
++    result->src[2] = scales;
++    result->src[3] = table;
++    result->src[4] = ids;
++
++    return result;
++}
++
++struct ggml_tensor * ggml_lamq_dequant(
++        struct ggml_context   * ctx,
++        struct ggml_tensor    * codes,
++        struct ggml_tensor    * scales,
++        struct ggml_tensor    * table,
++        struct ggml_lamq_format fmt,
++        int64_t                 n) {
++    ggml_lamq_check(codes, scales, table, fmt, n);
++
++    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, codes->ne[1], codes->ne[2]);
++
++    ggml_lamq_set_format(result, fmt);
++
++    result->op     = GGML_OP_LAMQ_DEQUANT;
++    result->src[0] = codes;
++    result->src[1] = scales;
++    result->src[2] = table;
++
++    return result;
++}
++
+ ////////////////////////////////////////////////////////////////////////////////
+ 
+ struct ggml_hash_set ggml_hash_set_new(size_t size) {
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 034a53b..ff00ca5 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -377,6 +377,9 @@ llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
+ llama_build_and_test(test-moe-cache-ops.cpp LINK ggml)
+ 
+ llama_build_and_test(test-backend-tensor.cpp LINK ggml)
++
++# LAMQ packed ops against golden vectors from the reference decoders: test-lamq-ops <golden dir> [backend]
++llama_build(test-lamq-ops.cpp LINK ggml)
+ llama_build_and_test(test-sleep.cpp LINK ggml)
+ llama_build_and_test(test-backend-sched.cpp LINK ggml)
+ 
+diff --git a/tests/test-lamq-ops.cpp b/tests/test-lamq-ops.cpp
+new file mode 100644
+index 0000000..f9757d4
+--- /dev/null
++++ b/tests/test-lamq-ops.cpp
+@@ -0,0 +1,253 @@
++// Checks GGML_OP_LAMQ_MUL_MAT and GGML_OP_LAMQ_DEQUANT against golden vectors produced by the
++// reference decoders.
++//
++// usage: test-lamq-ops <golden dir> [backend name, default CPU]
++//
++// <golden dir>/manifest.txt has one case per line: name kind k g log2K m n slots
++// and each case has the files <name>.<what>.npy (C order, so the ggml shape is the reversed NumPy shape):
++//   codes [m, bytes], scales [m], table, w [m, n], x1 [1, n], y1 [1, m], x5 [5, n], y5 [5, m]
++//   id_codes [slots, m, bytes], id_scales [slots, m], ids [1, n_ids],
++//   id_x [1, n], id_y [1, n_ids, m]            (one x shared by all ids)
++//   id_xk [1, n_ids, n], id_yk [1, n_ids, m]   (one x per id)
++
++#include "ggml.h"
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++
++#include <cinttypes>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <thread>
++#include <vector>
++
++struct npy {
++    std::string          descr;
++    std::vector<int64_t> shape;
++    std::vector<char>    data;
++
++    int64_t nelements() const {
++        int64_t n = 1;
++        for (int64_t d : shape) {
++            n *= d;
++        }
++        return n;
++    }
++};
++
++static npy npy_load(const std::string & path) {
++    std::ifstream f(path, std::ios::binary);
++    if (!f) {
++        fprintf(stderr, "cannot open %s\n", path.c_str());
++        exit(1);
++    }
++    char magic[8];
++    f.read(magic, 8);
++    GGML_ASSERT(f && memcmp(magic, "\x93NUMPY", 6) == 0);
++    uint32_t hlen = 0;
++    if (magic[6] == 1) {
++        uint16_t h16;
++        f.read((char *) &h16, 2);
++        hlen = h16;
++    } else {
++        f.read((char *) &hlen, 4);
++    }
++    std::string header(hlen, '\0');
++    f.read(&header[0], hlen);
++
++    npy res;
++    size_t p = header.find("'descr'");
++    GGML_ASSERT(p != std::string::npos);
++    p = header.find('\'', p + 7);
++    res.descr = header.substr(p + 1, header.find('\'', p + 1) - p - 1);
++    GGML_ASSERT(header.find("'fortran_order': False") != std::string::npos);
++    p = header.find('(', header.find("'shape'"));
++    const size_t end = header.find(')', p);
++    std::stringstream dims(header.substr(p + 1, end - p - 1));
++    std::string tok;
++    while (std::getline(dims, tok, ',')) {
++        if (tok.find_first_of("0123456789") != std::string::npos) {
++            res.shape.push_back(std::stoll(tok));
++        }
++    }
++    const size_t item = std::stoul(res.descr.substr(2));
++    res.data.resize(res.nelements() * item);
++    f.read(res.data.data(), res.data.size());
++    GGML_ASSERT(f);
++    return res;
++}
++
++static ggml_type npy_type(const npy & a) {
++    if (a.descr == "<f4") { return GGML_TYPE_F32; }
++    if (a.descr == "<f2") { return GGML_TYPE_F16; }
++    if (a.descr == "<u4" || a.descr == "<i4") { return GGML_TYPE_I32; }
++    if (a.descr == "|u1" || a.descr == "|i1") { return GGML_TYPE_I8; }
++    fprintf(stderr, "unsupported npy dtype %s\n", a.descr.c_str());
++    exit(1);
++}
++
++// input tensor with the reversed NumPy shape
++static ggml_tensor * new_input(ggml_context * ctx, const npy & a) {
++    int64_t ne[GGML_MAX_DIMS] = { 1, 1, 1, 1 };
++    const int n_dims = (int) a.shape.size();
++    GGML_ASSERT(n_dims >= 1 && n_dims <= GGML_MAX_DIMS);
++    for (int i = 0; i < n_dims; i++) {
++        ne[i] = a.shape[n_dims - 1 - i];
++    }
++    return ggml_new_tensor(ctx, npy_type(a), n_dims, ne);
++}
++
++// max|y - y_ref| / max|y_ref|
++static double rel_err(const std::vector<float> & y, const npy & ref) {
++    GGML_ASSERT(ref.descr == "<f8" && (int64_t) y.size() == ref.nelements());
++    const double * r = (const double *) ref.data.data();
++    double max_diff = 0.0;
++    double max_ref  = 0.0;
++    for (size_t i = 0; i < y.size(); i++) {
++        max_diff = std::max(max_diff, std::fabs((double) y[i] - r[i]));
++        max_ref  = std::max(max_ref, std::fabs(r[i]));
++    }
++    return max_diff / max_ref;
++}
++
++static std::vector<float> get_f32(const ggml_tensor * t) {
++    GGML_ASSERT(t->type == GGML_TYPE_F32);
++    std::vector<float> res(ggml_nelements(t));
++    ggml_backend_tensor_get(t, res.data(), 0, ggml_nbytes(t));
++    return res;
++}
++
++int main(int argc, char ** argv) {
++    if (argc < 2) {
++        fprintf(stderr, "usage: %s <golden dir> [backend name]\n", argv[0]);
++        return 1;
++    }
++    const std::string dir          = argv[1];
++    const std::string backend_name = argc > 2 ? argv[2] : "CPU";
++    const double      tol          = 1e-5;
++
++    ggml_backend_load_all();
++    ggml_backend_dev_t dev = ggml_backend_dev_by_name(backend_name.c_str());
++    if (!dev) {
++        fprintf(stderr, "no backend device named %s\n", backend_name.c_str());
++        return 1;
++    }
++    ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
++    GGML_ASSERT(backend);
++    auto set_n_threads = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_set_n_threads");
++    if (set_n_threads) {
++        set_n_threads(backend, std::min(4u, std::max(1u, std::thread::hardware_concurrency())));
++    }
++    printf("backend: %s (%s)\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));
++
++    std::ifstream manifest(dir + "/manifest.txt");
++    if (!manifest) {
++        fprintf(stderr, "cannot open %s/manifest.txt\n", dir.c_str());
++        return 1;
++    }
++
++    int n_cases = 0;
++    int n_fail  = 0;
++    double worst = 0.0;
++
++    std::string name;
++    int kind, k, g, log2_K;
++    int64_t m, n, slots;
++    while (manifest >> name >> kind >> k >> g >> log2_K >> m >> n >> slots) {
++        const std::string base = dir + "/" + name + ".";
++        const char * in_names[] = { "codes", "scales", "table", "x1", "x5", "id_codes", "id_scales", "ids", "id_x", "id_xk" };
++        enum { CODES, SCALES, TABLE, X1, X5, ID_CODES, ID_SCALES, IDS, ID_X, ID_XK, N_IN };
++
++        ggml_init_params ip = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
++        ggml_context * ctx_in = ggml_init(ip);
++        ggml_context * ctx    = ggml_init(ip);
++
++        std::vector<npy> arrays;
++        ggml_tensor * in[N_IN];
++        for (int i = 0; i < N_IN; i++) {
++            arrays.push_back(npy_load(base + in_names[i] + ".npy"));
++            in[i] = new_input(ctx_in, arrays.back());
++        }
++        // ids come as [1, n_ids]; one x per id comes as [1, n_ids, n]: both already have the ggml layout
++        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx_in, backend);
++        GGML_ASSERT(buf);
++        for (int i = 0; i < N_IN; i++) {
++            GGML_ASSERT(ggml_nbytes(in[i]) == arrays[i].data.size());
++            ggml_backend_tensor_set(in[i], arrays[i].data.data(), 0, arrays[i].data.size());
++        }
++
++        const ggml_lamq_format fmt = { (ggml_lamq_kind) kind, k, g, log2_K };
++
++        ggml_tensor * w   = ggml_lamq_dequant(ctx, in[CODES], in[SCALES], in[TABLE], fmt, n);
++        ggml_tensor * y1  = ggml_lamq_mul_mat(ctx, in[CODES], in[X1], in[SCALES], in[TABLE], nullptr, fmt);
++        ggml_tensor * y5  = ggml_lamq_mul_mat(ctx, in[CODES], in[X5], in[SCALES], in[TABLE], nullptr, fmt);
++        ggml_tensor * yid = ggml_lamq_mul_mat(ctx, in[ID_CODES], in[ID_X], in[ID_SCALES], in[TABLE], in[IDS], fmt);
++        ggml_tensor * yik = ggml_lamq_mul_mat(ctx, in[ID_CODES], in[ID_XK], in[ID_SCALES], in[TABLE], in[IDS], fmt);
++
++        ggml_cgraph * gf = ggml_new_graph(ctx);
++        ggml_tensor * outs[] = { w, y1, y5, yid, yik };
++        bool supported = true;
++        for (ggml_tensor * t : outs) {
++            supported = supported && ggml_backend_supports_op(backend, t);
++            ggml_build_forward_expand(gf, t);
++        }
++
++        ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
++        GGML_ASSERT(supported && ggml_gallocr_alloc_graph(galloc, gf));
++        GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
++
++        // (1) dequantized matrix: exact
++        const npy w_ref = npy_load(base + "w.npy");
++        const std::vector<float> w_out = get_f32(w);
++        GGML_ASSERT(w_ref.descr == "<f4" && (int64_t) w_out.size() == w_ref.nelements() && w->ne[0] == n && w->ne[1] == m);
++        int64_t n_mismatch = 0;
++        for (size_t i = 0; i < w_out.size(); i++) {
++            n_mismatch += memcmp(&w_out[i], w_ref.data.data() + 4 * i, 4) != 0;
++        }
++
++        // (2) mat-vec, T = 1 and T = 5
++        const double e1 = rel_err(get_f32(y1), npy_load(base + "y1.npy"));
++        const double e5 = rel_err(get_f32(y5), npy_load(base + "y5.npy"));
++
++        // (3) id variant: 8 ids, one of them -1
++        const std::vector<float> yid_out = get_f32(yid);
++        const std::vector<float> yik_out = get_f32(yik);
++        const double eid = rel_err(yid_out, npy_load(base + "id_y.npy"));
++        const double eik = rel_err(yik_out, npy_load(base + "id_yk.npy"));
++        const int32_t * ids = (const int32_t *) arrays[IDS].data.data();
++        const int64_t n_ids = arrays[IDS].shape.back();
++        GGML_ASSERT(yid->ne[0] == m && yid->ne[1] == n_ids && yid->ne[2] == 1);
++        int64_t n_neg     = 0;
++        int64_t n_nonzero = 0;
++        for (int64_t i = 0; i < n_ids; i++) {
++            if (ids[i] < 0) {
++                n_neg++;
++                for (int64_t r = 0; r < m; r++) {
++                    n_nonzero += yid_out[i * m + r] != 0.0f || yik_out[i * m + r] != 0.0f;
++                }
++            }
++        }
++
++        const bool ok = n_mismatch == 0 && e1 <= tol && e5 <= tol && eid <= tol && eik <= tol && n_neg == 1 && n_nonzero == 0;
++        printf("%-16s dequant mismatches %" PRId64 "/%zu | rel err T=1 %.2e T=5 %.2e | ids %.2e, x per id %.2e, id -1 nonzero %" PRId64 " | %s\n",
++            name.c_str(), n_mismatch, w_out.size(), e1, e5, eid, eik, n_nonzero, ok ? "OK" : "FAIL");
++        worst = std::max(std::max(worst, std::max(e1, e5)), std::max(eid, eik));
++        n_cases++;
++        n_fail += !ok;
++
++        ggml_gallocr_free(galloc);
++        ggml_backend_buffer_free(buf);
++        ggml_free(ctx);
++        ggml_free(ctx_in);
++    }
++
++    ggml_backend_free(backend);
++
++    printf("%d cases, %d failed, worst mat-vec rel err %.2e (tolerance %.0e)\n", n_cases, n_fail, worst, tol);
++    return n_cases > 0 && n_fail == 0 ? 0 : 1;
++}

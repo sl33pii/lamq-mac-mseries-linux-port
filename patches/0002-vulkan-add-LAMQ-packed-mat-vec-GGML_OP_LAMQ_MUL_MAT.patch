@@ -1,0 +1,860 @@
+From ad7fe8dc7f96da63a12b15c9448c11bc494ab90d Mon Sep 17 00:00:00 2001
+From: sl33pii <45739759+sl33pii@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 00:32:49 -0300
+Subject: [PATCH 2/2] vulkan: add LAMQ packed mat-vec (GGML_OP_LAMQ_MUL_MAT)
+
+One shader, lamq_mul_mat_vec.comp, in three variants (rtr, ht, lm) for f16 or
+f32 tables and scales. A workgroup is one subgroup that computes 4 rows of one
+result column and reduces with subgroupAdd; the table stays in a storage
+buffer. Result columns with ids take their slot from the ids tensor, and a
+negative id gives zeros.
+
+test-lamq-ops now compares another backend with the CPU op (1e-4), fails on
+non-finite output, covers ids with 3 tokens, and has a --bench mode.
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-common.h     |   2 +
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |  18 +
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |   1 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 136 +++++++
+ .../vulkan-shaders/lamq_mul_mat_vec.comp      | 126 ++++++
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   9 +
+ tests/test-lamq-ops.cpp                       | 365 ++++++++++++++----
+ 7 files changed, 574 insertions(+), 83 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/lamq_mul_mat_vec.comp
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+index a3908b2..4ae2373 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -121,6 +121,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+ void ggml_vk_cpy_to_contiguous(ggml_backend_vk_context * ctx, vk_context& subctx, vk_pipeline pipeline, const ggml_tensor * tensor, const vk_subbuffer & in, const vk_subbuffer & out);
+ bool ggml_vk_can_use_fwht(const ggml_backend_vk_context * ctx, const ggml_tensor * src1, const ggml_tensor * dst);
+ void ggml_vk_fwht(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src, ggml_tensor * dst);
++bool ggml_vk_lamq_mul_mat_supported(const vk_device& device, const ggml_tensor * dst);
++void ggml_vk_lamq_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
+ void ggml_vk_get_rows(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+ void ggml_vk_get_rows_back(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+ void ggml_vk_acc(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index 7c61cdf..31cecef 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -212,6 +212,24 @@ struct vk_op_fwht_push_constants {
+     float scale;
+ };
+ 
++struct vk_op_lamq_mul_mat_vec_push_constants {
++    uint32_t m;
++    uint32_t n;
++    uint32_t row_words;
++    uint32_t k;
++    uint32_t g;
++    uint32_t hash_shift;
++    uint32_t n_slots;
++    uint32_t has_ids;
++    uint32_t x_div;
++    uint32_t codes_offset;
++    uint32_t x_offset;
++    uint32_t scales_offset;
++    uint32_t table_offset;
++    uint32_t ids_offset;
++    uint32_t d_offset;
++};
++
+ struct vk_op_dsv4_hc_comb_push_constants {
+     uint32_t n_tokens;
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 7c052a6..5f04683 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1021,6 +1021,7 @@ struct vk_device_struct {
+     vk_pipeline pipeline_fwht_f32[num_fwht_pipelines];
+     vk_pipeline pipeline_fwht_f16[num_fwht_pipelines];
+     uint32_t    fwht_rows_per_wg[num_fwht_pipelines] = {};
++    vk_pipeline pipeline_lamq_mul_mat_vec[3][2][2]; // [ggml_lamq_kind][table is f16][scales are f16]
+     vk_pipeline pipeline_cumsum_f32;
+     vk_pipeline pipeline_cumsum_small_f32;
+     vk_pipeline pipeline_cumsum_multipass1_f32;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 4c43086..59ba656 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4328,6 +4328,19 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_f32_wg512, "cross_entropy_loss_f32_wg512", cross_entropy_loss_f32_len, cross_entropy_loss_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, { 512 }, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_back_f32, "cross_entropy_loss_back_f32", cross_entropy_loss_back_f32_len, cross_entropy_loss_back_f32_data, "main", 4, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_back_f32_wg512, "cross_entropy_loss_back_f32_wg512", cross_entropy_loss_back_f32_len, cross_entropy_loss_back_f32_data, "main", 4, sizeof(vk_op_push_constants), {1, 1, 1}, { 512 }, 1);
++    // LAMQ packed mat-vec: one full subgroup per workgroup, reduced with subgroupAdd
++    if (device->subgroup_arithmetic && device->subgroup_require_full_support) {
++#define CREATE_LAMQ_MUL_MAT_VEC(KIND, NAME) \
++        ggml_vk_create_pipeline(device, device->pipeline_lamq_mul_mat_vec[KIND][0][0], "lamq_mul_mat_vec_" #NAME "_f32_f32", lamq_mul_mat_vec_ ## NAME ## _f32_f32_len, lamq_mul_mat_vec_ ## NAME ## _f32_f32_data, "main", 6, sizeof(vk_op_lamq_mul_mat_vec_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true, true, device->subgroup_size); \
++        ggml_vk_create_pipeline(device, device->pipeline_lamq_mul_mat_vec[KIND][0][1], "lamq_mul_mat_vec_" #NAME "_f32_f16", lamq_mul_mat_vec_ ## NAME ## _f32_f16_len, lamq_mul_mat_vec_ ## NAME ## _f32_f16_data, "main", 6, sizeof(vk_op_lamq_mul_mat_vec_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true, true, device->subgroup_size); \
++        ggml_vk_create_pipeline(device, device->pipeline_lamq_mul_mat_vec[KIND][1][0], "lamq_mul_mat_vec_" #NAME "_f16_f32", lamq_mul_mat_vec_ ## NAME ## _f16_f32_len, lamq_mul_mat_vec_ ## NAME ## _f16_f32_data, "main", 6, sizeof(vk_op_lamq_mul_mat_vec_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true, true, device->subgroup_size); \
++        ggml_vk_create_pipeline(device, device->pipeline_lamq_mul_mat_vec[KIND][1][1], "lamq_mul_mat_vec_" #NAME "_f16_f16", lamq_mul_mat_vec_ ## NAME ## _f16_f16_len, lamq_mul_mat_vec_ ## NAME ## _f16_f16_data, "main", 6, sizeof(vk_op_lamq_mul_mat_vec_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true, true, device->subgroup_size);
++        CREATE_LAMQ_MUL_MAT_VEC(GGML_LAMQ_KIND_RTR, rtr)
++        CREATE_LAMQ_MUL_MAT_VEC(GGML_LAMQ_KIND_HT, ht)
++        CREATE_LAMQ_MUL_MAT_VEC(GGML_LAMQ_KIND_LM, lm)
++#undef CREATE_LAMQ_MUL_MAT_VEC
++    }
++
+     // Intel Windows driver in range [32.0.101.8509, 32.0.101.8860) will crash when using fwht kernels so we gate that here
+     const bool can_use_fwht = device->driver_id != vk::DriverId::eIntelProprietaryWindows ||
+         !ggml_vk_intel_windows_driver_in_range(device->properties.driverVersion, 101, 8509, 101, 8860);
+@@ -8497,6 +8510,122 @@ void ggml_vk_fwht(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
+     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src_buf, dst_buf }, pc, { workgroups_x, 1, 1 });
+ }
+ 
++// the shader constants of lamq_mul_mat_vec.comp
++static constexpr uint32_t lamq_mul_mat_vec_rows  = 4;
++static constexpr uint32_t lamq_mul_mat_vec_chunk = 16;
++
++bool ggml_vk_lamq_mul_mat_supported(const vk_device& device, const ggml_tensor * dst) {
++    const ggml_tensor * codes  = dst->src[0];
++    const ggml_tensor * x      = dst->src[1];
++    const ggml_tensor * scales = dst->src[2];
++    const ggml_tensor * table  = dst->src[3];
++    const ggml_tensor * ids    = dst->src[4];
++
++    const int kind = ggml_get_op_params_i32(dst, 0);
++    const int k    = ggml_get_op_params_i32(dst, 1);
++    const int g    = ggml_get_op_params_i32(dst, 2);
++
++    if (kind < 0 || kind > GGML_LAMQ_KIND_LM) {
++        return false;
++    }
++    for (const ggml_tensor * t : { scales, table }) {
++        if ((t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_F32) || !ggml_is_contiguous(t)) {
++            return false;
++        }
++    }
++    if (device->pipeline_lamq_mul_mat_vec[kind][table->type == GGML_TYPE_F16][scales->type == GGML_TYPE_F16] == nullptr) {
++        return false;
++    }
++    if (x->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_is_contiguous(codes)) {
++        return false;
++    }
++    if (ids && (ids->type != GGML_TYPE_I32 || !ggml_is_contiguous(ids))) {
++        return false;
++    }
++
++    const int64_t n = x->ne[0];
++    const int64_t m = codes->ne[1];
++    // the shader reads whole chunks of columns, and rows as 32-bit words
++    if (n % lamq_mul_mat_vec_chunk != 0 || codes->nb[1] % 4 != 0) {
++        return false;
++    }
++    // weights per state: 1, or for HT a divisor of the chunk
++    if (kind == GGML_LAMQ_KIND_HT ? (g < 1 || lamq_mul_mat_vec_chunk % g != 0) : g != 1) {
++        return false;
++    }
++    // a 12-bit state or a k-bit index is cut out of two words
++    if (k < 1 || k > 16) {
++        return false;
++    }
++    // one workgroup per block of rows and per result column
++    if (CEIL_DIV(m, lamq_mul_mat_vec_rows) > device->properties.limits.maxComputeWorkGroupCount[0] ||
++        dst->ne[1] * dst->ne[2] > device->properties.limits.maxComputeWorkGroupCount[1]) {
++        return false;
++    }
++    // bit offsets and buffer indices are 32-bit
++    if (n * k > UINT32_MAX || ggml_nbytes(codes) / 4 > UINT32_MAX) {
++        return false;
++    }
++
++    return true;
++}
++
++void ggml_vk_lamq_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
++    const ggml_tensor * codes  = dst->src[0];
++    const ggml_tensor * x      = dst->src[1];
++    const ggml_tensor * scales = dst->src[2];
++    const ggml_tensor * table  = dst->src[3];
++    const ggml_tensor * ids    = dst->src[4];
++
++    const int kind   = ggml_get_op_params_i32(dst, 0);
++    const int k      = ggml_get_op_params_i32(dst, 1);
++    const int g      = ggml_get_op_params_i32(dst, 2);
++    const int log2_K = ggml_get_op_params_i32(dst, 3);
++
++    vk_pipeline pipeline = ctx->device->pipeline_lamq_mul_mat_vec[kind][table->type == GGML_TYPE_F16][scales->type == GGML_TYPE_F16];
++    GGML_ASSERT(pipeline != nullptr);
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++
++    const uint32_t m = (uint32_t)codes->ne[1];
++    const uint32_t n = (uint32_t)x->ne[0];
++
++    // one result column per token, or per (id, token); with ids, x has one column per result column
++    // or one per token, shared by its ids
++    const uint32_t n_cols   = (uint32_t)(dst->ne[1] * dst->ne[2]);
++    const bool     x_per_id = !ids || (x->ne[1] == ids->ne[0] && x->ne[2] == ids->ne[1]);
++
++    const vk_subbuffer codes_buf  = ggml_vk_tensor_subbuffer(ctx, codes, true);
++    const vk_subbuffer x_buf      = ggml_vk_tensor_subbuffer(ctx, x, true);
++    const vk_subbuffer scales_buf = ggml_vk_tensor_subbuffer(ctx, scales, true);
++    const vk_subbuffer table_buf  = ggml_vk_tensor_subbuffer(ctx, table, true);
++    const vk_subbuffer ids_buf    = ids ? ggml_vk_tensor_subbuffer(ctx, ids, true) : x_buf; // unused without ids
++    const vk_subbuffer dst_buf    = ggml_vk_tensor_subbuffer(ctx, dst, true);
++
++    // byte codes are read as words too
++    GGML_ASSERT(get_misalign_bytes(ctx, codes) % 4 == 0);
++
++    const vk_op_lamq_mul_mat_vec_push_constants pc = {
++        m,
++        n,
++        (uint32_t)(codes->nb[1] / 4),
++        (uint32_t)k,
++        (uint32_t)g,
++        (uint32_t)(32 - log2_K),
++        (uint32_t)codes->ne[2],
++        ids ? 1u : 0u,
++        x_per_id ? 1u : (uint32_t)ids->ne[0],
++        get_misalign_bytes(ctx, codes) / 4,
++        get_misalign_bytes(ctx, x) / (uint32_t)sizeof(float),
++        get_misalign_bytes(ctx, scales) / (uint32_t)ggml_type_size(scales->type),
++        get_misalign_bytes(ctx, table) / (uint32_t)ggml_type_size(table->type),
++        ids ? get_misalign_bytes(ctx, ids) / (uint32_t)sizeof(int32_t) : 0u,
++        get_misalign_bytes(ctx, dst) / (uint32_t)sizeof(float),
++    };
++
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { codes_buf, x_buf, scales_buf, table_buf, ids_buf, dst_buf }, pc,
++        { CEIL_DIV(m, lamq_mul_mat_vec_rows), n_cols, 1 });
++}
++
+ static uint32_t ggml_vk_nb_elem(const ggml_tensor * t, int i) {
+     return (uint32_t)(t->nb[i] / ggml_type_size(t->type));
+ }
+@@ -14940,6 +15069,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+ 
+         break;
+ 
++    case GGML_OP_LAMQ_MUL_MAT:
++        ggml_vk_lamq_mul_mat(ctx, compute_ctx, node);
++
++        break;
++
+     case GGML_OP_TOP_K_MASK:
+         ggml_vk_top_k_mask(ctx, compute_ctx, node);
+ 
+@@ -18302,6 +18436,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+         case GGML_OP_GATED_LINEAR_ATTN:
+             // the shader block size is hardcoded to head_size 64
+             return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && op->src[0]->ne[0] == 64;
++        case GGML_OP_LAMQ_MUL_MAT:
++            return ggml_vk_lamq_mul_mat_supported(device, op);
+         case GGML_OP_LIGHTNING_INDEXER:
+             {
+                 const ggml_tensor * q = op->src[0];
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/lamq_mul_mat_vec.comp b/ggml/src/ggml-vulkan/vulkan-shaders/lamq_mul_mat_vec.comp
+new file mode 100644
+index 0000000..6f5ddb2
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/lamq_mul_mat_vec.comp
+@@ -0,0 +1,126 @@
++#version 450
++
++// Mat-vec with a LAMQ packed matrix (GGML_OP_LAMQ_MUL_MAT, see ggml.h for the formats).
++//
++// A packed row is a little-endian stream of 32-bit words:
++//   RTR: column j reads the 12-bit state at bit (n-1-j)*k; weight = table[state]
++//   HT:  group j (g columns) reads the 12-bit state at bit (n-(j+1)*g)*k; weights = table row hash(state)
++//   LM:  column j reads the k-bit index at bit j*k; weight = table[index]
++// Bits past the row end are zero. Every weight is multiplied by the scale of its row.
++//
++// One workgroup is one subgroup. It computes ROWS result rows for one result column: each invocation
++// takes every BLOCK_SIZE-th chunk of CHUNK columns, and subgroupAdd sums the partial dot products.
++// The table stays in a storage buffer (shared memory is slower on some drivers).
++
++#extension GL_EXT_control_flow_attributes : enable
++#extension GL_EXT_shader_16bit_storage : require
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++
++#define LAMQ_RTR 0
++#define LAMQ_HT  1
++#define LAMQ_LM  2
++
++#define ROWS  4
++#define CHUNK 16
++
++layout(constant_id = 0) const uint BLOCK_SIZE = 32; // the subgroup size
++
++layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
++
++layout(push_constant) uniform parameter
++{
++    uint m;             // rows of a matrix
++    uint n;             // columns, a multiple of CHUNK
++    uint row_words;     // 32-bit words between two rows
++    uint k;             // bits per weight
++    uint g;             // weights per state (HT), divides CHUNK
++    uint hash_shift;    // 32 - log2(table rows) (HT)
++    uint n_slots;       // matrices in the codes tensor
++    uint has_ids;       // 0: every result column uses slot 0
++    uint x_div;         // result column p reads activation column p / x_div
++    uint codes_offset;
++    uint x_offset;
++    uint scales_offset;
++    uint table_offset;
++    uint ids_offset;
++    uint d_offset;
++};
++
++layout(binding = 0, std430) readonly buffer A { uint data_codes[]; };
++layout(binding = 1, std430) readonly buffer B { float data_x[]; };
++layout(binding = 2, std430) readonly buffer S { SCALE_TYPE data_scales[]; };
++layout(binding = 3, std430) readonly buffer T { TABLE_TYPE data_table[]; };
++layout(binding = 4, std430) readonly buffer I { int data_ids[]; };
++layout(binding = 5, std430) writeonly buffer D { float data_d[]; };
++
++// the 32 bits of a row starting at bit bp
++uint row_bits(const uint row_base, const uint bp) {
++    const uint wi  = bp >> 5;
++    const uint off = bp & 31u;
++    const uint lo  = data_codes[row_base + wi];
++    const uint hi  = (wi + 1u < row_words) ? data_codes[row_base + wi + 1u] : 0u;
++    return off == 0u ? lo : ((lo >> off) | (hi << (32u - off)));
++}
++
++void main() {
++    const uint lane = gl_SubgroupInvocationID;
++    const uint row0 = gl_WorkGroupID.x * ROWS;
++    const uint col  = gl_WorkGroupID.y;
++
++    const int id = has_ids != 0u ? data_ids[ids_offset + col] : 0;
++    if (id < 0 || uint(id) >= n_slots) {
++        // no matrix for this column: zeros
++        if (lane < ROWS && row0 + lane < m) {
++            data_d[d_offset + col * m + row0 + lane] = 0.0;
++        }
++        return;
++    }
++    const uint slot_row0 = uint(id) * m + row0;
++    const uint x_base    = x_offset + (col / x_div) * n;
++
++    float acc[ROWS];
++    [[unroll]] for (uint r = 0; r < ROWS; r++) {
++        acc[r] = 0.0;
++    }
++
++    for (uint c = lane * CHUNK; c < n; c += BLOCK_SIZE * CHUNK) {
++        float x[CHUNK];
++        [[unroll]] for (uint t = 0; t < CHUNK; t++) {
++            x[t] = data_x[x_base + c + t];
++        }
++        [[unroll]] for (uint r = 0; r < ROWS; r++) {
++            // rows past the end repeat the last row, their sums are not stored
++            const uint row_base = codes_offset + min(slot_row0 + r, uint(id) * m + m - 1u) * row_words;
++            float a = 0.0;
++#if LAMQ_KIND == LAMQ_RTR
++            [[unroll]] for (uint t = 0; t < CHUNK; t++) {
++                const uint state = row_bits(row_base, (n - 1u - (c + t)) * k) & 4095u;
++                a += float(data_table[table_offset + state]) * x[t];
++            }
++#elif LAMQ_KIND == LAMQ_HT
++            for (uint t = 0; t < CHUNK; t += g) {
++                const uint state = row_bits(row_base, (n - (c + t) - g) * k) & 4095u;
++                const uint idx   = ((state * 0x9E3779B1u) >> hash_shift) * g;
++                for (uint i = 0; i < g; i++) {
++                    a += float(data_table[table_offset + idx + i]) * x[t + i];
++                }
++            }
++#else
++            const uint mask = (1u << k) - 1u;
++            [[unroll]] for (uint t = 0; t < CHUNK; t++) {
++                const uint idx = row_bits(row_base, (c + t) * k) & mask;
++                a += float(data_table[table_offset + idx]) * x[t];
++            }
++#endif
++            acc[r] += a;
++        }
++    }
++
++    [[unroll]] for (uint r = 0; r < ROWS; r++) {
++        const float sum = subgroupAdd(acc[r]);
++        if (lane == 0u && row0 + r < m) {
++            data_d[d_offset + col * m + row0 + r] = sum * float(data_scales[scales_offset + slot_row0 + r]);
++        }
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 5e6eab1..851dc86 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1110,6 +1110,15 @@ void process_shaders() {
+     string_to_spv("fwht_shmem_f32", "fwht.comp", {{"A_TYPE", "float"}, {"FWHT_SHMEM", "1"}});
+     string_to_spv("fwht_f16", "fwht.comp", {{"A_TYPE", "float16_t"}});
+     string_to_spv("fwht_shmem_f16", "fwht.comp", {{"A_TYPE", "float16_t"}, {"FWHT_SHMEM", "1"}});
++    // LAMQ packed mat-vec: kind x table type x scales type
++    for (const auto & kind : std::vector<std::pair<std::string, std::string>>{{"rtr", "0"}, {"ht", "1"}, {"lm", "2"}}) {
++        for (const auto & table : std::vector<std::pair<std::string, std::string>>{{"f32", "float"}, {"f16", "float16_t"}}) {
++            for (const auto & scales : std::vector<std::pair<std::string, std::string>>{{"f32", "float"}, {"f16", "float16_t"}}) {
++                string_to_spv("lamq_mul_mat_vec_" + kind.first + "_" + table.first + "_" + scales.first, "lamq_mul_mat_vec.comp",
++                    {{"LAMQ_KIND", kind.second}, {"TABLE_TYPE", table.second}, {"SCALE_TYPE", scales.second}});
++            }
++        }
++    }
+     string_to_spv("count_equal_i32", "count_equal.comp", merge_maps(base_dict, {{"A_TYPE", "int"}, {"B_TYPE", "int"}, {"D_TYPE", "int"}}));
+     string_to_spv("dsv4_hc_comb_f32", "dsv4_hc_comb.comp", {});
+     string_to_spv("dsv4_hc_pre_f32",  "dsv4_hc_pre.comp",  {});
+diff --git a/tests/test-lamq-ops.cpp b/tests/test-lamq-ops.cpp
+index f9757d4..3844ba5 100644
+--- a/tests/test-lamq-ops.cpp
++++ b/tests/test-lamq-ops.cpp
+@@ -2,6 +2,11 @@
+ // reference decoders.
+ //
+ // usage: test-lamq-ops <golden dir> [backend name, default CPU]
++//        test-lamq-ops --bench <backend name>
++//
++// The CPU backend is compared with the float64 reference (1e-5) and must decode the weights exactly.
++// Another backend must support every mat-vec itself, and is compared with the CPU backend (1e-4).
++// --bench times the mat-vec on random data and prints weights per second.
+ //
+ // <golden dir>/manifest.txt has one case per line: name kind k g log2K m n slots
+ // and each case has the files <name>.<what>.npy (C order, so the ggml shape is the reversed NumPy shape):
+@@ -9,11 +14,15 @@
+ //   id_codes [slots, m, bytes], id_scales [slots, m], ids [1, n_ids],
+ //   id_x [1, n], id_y [1, n_ids, m]            (one x shared by all ids)
+ //   id_xk [1, n_ids, n], id_yk [1, n_ids, m]   (one x per id)
++//   ids3 [3, n_ids], id3_x [3, n], id3_y [3, n_ids, m], id3_xk [3, n_ids, n], id3_yk [3, n_ids, m]
++//                                              (the same with 3 tokens, on id_codes and id_scales)
+ 
+ #include "ggml.h"
+ #include "ggml-alloc.h"
+ #include "ggml-backend.h"
+ 
++#include <algorithm>
++#include <chrono>
+ #include <cinttypes>
+ #include <cmath>
+ #include <cstdint>
+@@ -21,6 +30,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <fstream>
++#include <random>
+ #include <sstream>
+ #include <string>
+ #include <thread>
+@@ -102,19 +112,27 @@ static ggml_tensor * new_input(ggml_context * ctx, const npy & a) {
+     return ggml_new_tensor(ctx, npy_type(a), n_dims, ne);
+ }
+ 
+-// max|y - y_ref| / max|y_ref|
+-static double rel_err(const std::vector<float> & y, const npy & ref) {
+-    GGML_ASSERT(ref.descr == "<f8" && (int64_t) y.size() == ref.nelements());
+-    const double * r = (const double *) ref.data.data();
++// max|y - y_ref| / max|y_ref|, infinite if y has a NaN or an infinity
++static double rel_err(const std::vector<float> & y, const std::vector<double> & ref) {
++    GGML_ASSERT(y.size() == ref.size());
+     double max_diff = 0.0;
+     double max_ref  = 0.0;
+     for (size_t i = 0; i < y.size(); i++) {
+-        max_diff = std::max(max_diff, std::fabs((double) y[i] - r[i]));
+-        max_ref  = std::max(max_ref, std::fabs(r[i]));
++        if (!std::isfinite(y[i])) {
++            return INFINITY;
++        }
++        max_diff = std::max(max_diff, std::fabs((double) y[i] - ref[i]));
++        max_ref  = std::max(max_ref, std::fabs(ref[i]));
+     }
+     return max_diff / max_ref;
+ }
+ 
++static std::vector<double> to_f64(const npy & a) {
++    GGML_ASSERT(a.descr == "<f8");
++    const double * d = (const double *) a.data.data();
++    return std::vector<double>(d, d + a.nelements());
++}
++
+ static std::vector<float> get_f32(const ggml_tensor * t) {
+     GGML_ASSERT(t->type == GGML_TYPE_F32);
+     std::vector<float> res(ggml_nelements(t));
+@@ -122,20 +140,11 @@ static std::vector<float> get_f32(const ggml_tensor * t) {
+     return res;
+ }
+ 
+-int main(int argc, char ** argv) {
+-    if (argc < 2) {
+-        fprintf(stderr, "usage: %s <golden dir> [backend name]\n", argv[0]);
+-        return 1;
+-    }
+-    const std::string dir          = argv[1];
+-    const std::string backend_name = argc > 2 ? argv[2] : "CPU";
+-    const double      tol          = 1e-5;
+-
+-    ggml_backend_load_all();
+-    ggml_backend_dev_t dev = ggml_backend_dev_by_name(backend_name.c_str());
++static ggml_backend_t init_backend(const std::string & name) {
++    ggml_backend_dev_t dev = ggml_backend_dev_by_name(name.c_str());
+     if (!dev) {
+-        fprintf(stderr, "no backend device named %s\n", backend_name.c_str());
+-        return 1;
++        fprintf(stderr, "no backend device named %s\n", name.c_str());
++        exit(1);
+     }
+     ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+     GGML_ASSERT(backend);
+@@ -144,6 +153,102 @@ int main(int argc, char ** argv) {
+         set_n_threads(backend, std::min(4u, std::max(1u, std::thread::hardware_concurrency())));
+     }
+     printf("backend: %s (%s)\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));
++    return backend;
++}
++
++enum { CODES, SCALES, TABLE, X1, X5, ID_CODES, ID_SCALES, IDS, ID_X, ID_XK, IDS3, ID3_X, ID3_XK, N_IN };
++static const char * in_names[N_IN] = { "codes", "scales", "table", "x1", "x5", "id_codes", "id_scales", "ids", "id_x", "id_xk", "ids3", "id3_x", "id3_xk" };
++
++// the mat-vecs of a case: T = 1, T = 5, then ids with a shared x and one x per id, for T = 1 and T = 3
++enum { Y1, Y5, YID, YIK, YID3, YIK3, N_MV };
++static const char * mv_names[N_MV] = { "y1", "y5", "id_y", "id_yk", "id3_y", "id3_yk" };
++
++struct case_result {
++    bool               supported = true; // the backend takes every op itself
++    std::vector<float> w;                // dequantized matrix, if asked for
++    std::vector<float> y[N_MV];
++};
++
++// one case on one backend
++static case_result run_case(ggml_backend_t backend, const std::vector<npy> & arrays, ggml_lamq_format fmt, int64_t n, bool with_dequant) {
++    ggml_init_params ip = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
++    ggml_context * ctx_in = ggml_init(ip);
++    ggml_context * ctx    = ggml_init(ip);
++
++    ggml_tensor * in[N_IN];
++    for (int i = 0; i < N_IN; i++) {
++        in[i] = new_input(ctx_in, arrays[i]);
++    }
++    // ids come as [T, n_ids] and one x per id as [T, n_ids, n]: reversed, that is the ggml layout
++    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx_in, backend);
++    GGML_ASSERT(buf);
++    for (int i = 0; i < N_IN; i++) {
++        GGML_ASSERT(ggml_nbytes(in[i]) == arrays[i].data.size());
++        ggml_backend_tensor_set(in[i], arrays[i].data.data(), 0, arrays[i].data.size());
++    }
++
++    ggml_tensor * y[N_MV];
++    y[Y1]   = ggml_lamq_mul_mat(ctx, in[CODES], in[X1], in[SCALES], in[TABLE], nullptr, fmt);
++    y[Y5]   = ggml_lamq_mul_mat(ctx, in[CODES], in[X5], in[SCALES], in[TABLE], nullptr, fmt);
++    y[YID]  = ggml_lamq_mul_mat(ctx, in[ID_CODES], in[ID_X], in[ID_SCALES], in[TABLE], in[IDS], fmt);
++    y[YIK]  = ggml_lamq_mul_mat(ctx, in[ID_CODES], in[ID_XK], in[ID_SCALES], in[TABLE], in[IDS], fmt);
++    y[YID3] = ggml_lamq_mul_mat(ctx, in[ID_CODES], in[ID3_X], in[ID_SCALES], in[TABLE], in[IDS3], fmt);
++    y[YIK3] = ggml_lamq_mul_mat(ctx, in[ID_CODES], in[ID3_XK], in[ID_SCALES], in[TABLE], in[IDS3], fmt);
++    ggml_tensor * w = with_dequant ? ggml_lamq_dequant(ctx, in[CODES], in[SCALES], in[TABLE], fmt, n) : nullptr;
++
++    case_result res;
++    ggml_cgraph * gf = ggml_new_graph(ctx);
++    for (ggml_tensor * t : y) {
++        res.supported = res.supported && ggml_backend_supports_op(backend, t);
++        ggml_build_forward_expand(gf, t);
++    }
++    if (w) {
++        res.supported = res.supported && ggml_backend_supports_op(backend, w);
++        ggml_build_forward_expand(gf, w);
++    }
++
++    if (res.supported) {
++        ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
++        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc, gf));
++        GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
++        for (int i = 0; i < N_MV; i++) {
++            res.y[i] = get_f32(y[i]);
++        }
++        if (w) {
++            GGML_ASSERT(w->ne[0] == n && w->ne[1] == arrays[CODES].shape[0]);
++            res.w = get_f32(w);
++        }
++        ggml_gallocr_free(galloc);
++    }
++
++    ggml_backend_buffer_free(buf);
++    ggml_free(ctx);
++    ggml_free(ctx_in);
++    return res;
++}
++
++// values in the result columns of negative ids that are not exactly zero
++static int64_t count_nonzero_negative_ids(const npy & ids, const std::vector<float> & y, int64_t m, int64_t * n_neg) {
++    const int32_t * id = (const int32_t *) ids.data.data();
++    GGML_ASSERT((int64_t) y.size() == ids.nelements() * m);
++    int64_t n_nonzero = 0;
++    for (int64_t i = 0; i < ids.nelements(); i++) {
++        if (id[i] < 0) {
++            (*n_neg)++;
++            for (int64_t r = 0; r < m; r++) {
++                n_nonzero += y[i * m + r] != 0.0f;
++            }
++        }
++    }
++    return n_nonzero;
++}
++
++static int test(const std::string & dir, const std::string & backend_name) {
++    const double tol_ref = 1e-5; // CPU against the float64 reference
++    const double tol_cpu = 1e-4; // another backend against the CPU
++
++    ggml_backend_t cpu     = init_backend("CPU");
++    ggml_backend_t backend = backend_name == "CPU" ? nullptr : init_backend(backend_name);
+ 
+     std::ifstream manifest(dir + "/manifest.txt");
+     if (!manifest) {
+@@ -153,101 +258,195 @@ int main(int argc, char ** argv) {
+ 
+     int n_cases = 0;
+     int n_fail  = 0;
+-    double worst = 0.0;
++    double worst_ref = 0.0;
++    double worst_cpu = 0.0;
+ 
+     std::string name;
+     int kind, k, g, log2_K;
+     int64_t m, n, slots;
+     while (manifest >> name >> kind >> k >> g >> log2_K >> m >> n >> slots) {
+         const std::string base = dir + "/" + name + ".";
+-        const char * in_names[] = { "codes", "scales", "table", "x1", "x5", "id_codes", "id_scales", "ids", "id_x", "id_xk" };
+-        enum { CODES, SCALES, TABLE, X1, X5, ID_CODES, ID_SCALES, IDS, ID_X, ID_XK, N_IN };
+-
+-        ggml_init_params ip = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
+-        ggml_context * ctx_in = ggml_init(ip);
+-        ggml_context * ctx    = ggml_init(ip);
+ 
+         std::vector<npy> arrays;
+-        ggml_tensor * in[N_IN];
+         for (int i = 0; i < N_IN; i++) {
+             arrays.push_back(npy_load(base + in_names[i] + ".npy"));
+-            in[i] = new_input(ctx_in, arrays.back());
+-        }
+-        // ids come as [1, n_ids]; one x per id comes as [1, n_ids, n]: both already have the ggml layout
+-        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx_in, backend);
+-        GGML_ASSERT(buf);
+-        for (int i = 0; i < N_IN; i++) {
+-            GGML_ASSERT(ggml_nbytes(in[i]) == arrays[i].data.size());
+-            ggml_backend_tensor_set(in[i], arrays[i].data.data(), 0, arrays[i].data.size());
+         }
++        GGML_ASSERT(arrays[IDS3].shape.size() == 2 && arrays[IDS3].shape[0] >= 2);
+ 
+         const ggml_lamq_format fmt = { (ggml_lamq_kind) kind, k, g, log2_K };
+ 
+-        ggml_tensor * w   = ggml_lamq_dequant(ctx, in[CODES], in[SCALES], in[TABLE], fmt, n);
+-        ggml_tensor * y1  = ggml_lamq_mul_mat(ctx, in[CODES], in[X1], in[SCALES], in[TABLE], nullptr, fmt);
+-        ggml_tensor * y5  = ggml_lamq_mul_mat(ctx, in[CODES], in[X5], in[SCALES], in[TABLE], nullptr, fmt);
+-        ggml_tensor * yid = ggml_lamq_mul_mat(ctx, in[ID_CODES], in[ID_X], in[ID_SCALES], in[TABLE], in[IDS], fmt);
+-        ggml_tensor * yik = ggml_lamq_mul_mat(ctx, in[ID_CODES], in[ID_XK], in[ID_SCALES], in[TABLE], in[IDS], fmt);
+-
+-        ggml_cgraph * gf = ggml_new_graph(ctx);
+-        ggml_tensor * outs[] = { w, y1, y5, yid, yik };
+-        bool supported = true;
+-        for (ggml_tensor * t : outs) {
+-            supported = supported && ggml_backend_supports_op(backend, t);
+-            ggml_build_forward_expand(gf, t);
+-        }
+-
+-        ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+-        GGML_ASSERT(supported && ggml_gallocr_alloc_graph(galloc, gf));
+-        GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
++        const case_result on_cpu = run_case(cpu, arrays, fmt, n, true);
++        GGML_ASSERT(on_cpu.supported);
+ 
+         // (1) dequantized matrix: exact
+         const npy w_ref = npy_load(base + "w.npy");
+-        const std::vector<float> w_out = get_f32(w);
+-        GGML_ASSERT(w_ref.descr == "<f4" && (int64_t) w_out.size() == w_ref.nelements() && w->ne[0] == n && w->ne[1] == m);
++        GGML_ASSERT(w_ref.descr == "<f4" && (int64_t) on_cpu.w.size() == w_ref.nelements());
+         int64_t n_mismatch = 0;
+-        for (size_t i = 0; i < w_out.size(); i++) {
+-            n_mismatch += memcmp(&w_out[i], w_ref.data.data() + 4 * i, 4) != 0;
++        for (size_t i = 0; i < on_cpu.w.size(); i++) {
++            n_mismatch += memcmp(&on_cpu.w[i], w_ref.data.data() + 4 * i, 4) != 0;
++        }
++
++        // (2) mat-vec with T = 1 and T = 5, (3) with ids, for T = 1 and T = 3: against the reference
++        double e_ref[N_MV];
++        double e_ref_max = 0.0;
++        for (int i = 0; i < N_MV; i++) {
++            e_ref[i]  = rel_err(on_cpu.y[i], to_f64(npy_load(base + mv_names[i] + ".npy")));
++            e_ref_max = std::max(e_ref_max, e_ref[i]);
+         }
+ 
+-        // (2) mat-vec, T = 1 and T = 5
+-        const double e1 = rel_err(get_f32(y1), npy_load(base + "y1.npy"));
+-        const double e5 = rel_err(get_f32(y5), npy_load(base + "y5.npy"));
+-
+-        // (3) id variant: 8 ids, one of them -1
+-        const std::vector<float> yid_out = get_f32(yid);
+-        const std::vector<float> yik_out = get_f32(yik);
+-        const double eid = rel_err(yid_out, npy_load(base + "id_y.npy"));
+-        const double eik = rel_err(yik_out, npy_load(base + "id_yk.npy"));
+-        const int32_t * ids = (const int32_t *) arrays[IDS].data.data();
+-        const int64_t n_ids = arrays[IDS].shape.back();
+-        GGML_ASSERT(yid->ne[0] == m && yid->ne[1] == n_ids && yid->ne[2] == 1);
++        // result columns of id -1 are exactly zero
+         int64_t n_neg     = 0;
+         int64_t n_nonzero = 0;
+-        for (int64_t i = 0; i < n_ids; i++) {
+-            if (ids[i] < 0) {
+-                n_neg++;
+-                for (int64_t r = 0; r < m; r++) {
+-                    n_nonzero += yid_out[i * m + r] != 0.0f || yik_out[i * m + r] != 0.0f;
++        const case_result * results[] = { &on_cpu, nullptr };
++
++        // the same mat-vecs on the other backend, against the CPU
++        case_result on_dev;
++        double e_cpu_max = 0.0;
++        if (backend) {
++            on_dev = run_case(backend, arrays, fmt, n, false);
++            if (on_dev.supported) {
++                results[1] = &on_dev;
++                for (int i = 0; i < N_MV; i++) {
++                    e_cpu_max = std::max(e_cpu_max, rel_err(on_dev.y[i], std::vector<double>(on_cpu.y[i].begin(), on_cpu.y[i].end())));
+                 }
+             }
+         }
++        for (const case_result * r : results) {
++            if (r) {
++                n_nonzero += count_nonzero_negative_ids(arrays[IDS], r->y[YID], m, &n_neg);
++                n_nonzero += count_nonzero_negative_ids(arrays[IDS], r->y[YIK], m, &n_neg);
++                n_nonzero += count_nonzero_negative_ids(arrays[IDS3], r->y[YID3], m, &n_neg);
++                n_nonzero += count_nonzero_negative_ids(arrays[IDS3], r->y[YIK3], m, &n_neg);
++            }
++        }
+ 
+-        const bool ok = n_mismatch == 0 && e1 <= tol && e5 <= tol && eid <= tol && eik <= tol && n_neg == 1 && n_nonzero == 0;
+-        printf("%-16s dequant mismatches %" PRId64 "/%zu | rel err T=1 %.2e T=5 %.2e | ids %.2e, x per id %.2e, id -1 nonzero %" PRId64 " | %s\n",
+-            name.c_str(), n_mismatch, w_out.size(), e1, e5, eid, eik, n_nonzero, ok ? "OK" : "FAIL");
+-        worst = std::max(std::max(worst, std::max(e1, e5)), std::max(eid, eik));
++        bool ok = n_mismatch == 0 && e_ref_max <= tol_ref && n_neg > 0 && n_nonzero == 0;
++        printf("%-16s dequant mismatches %" PRId64 "/%zu | rel err T=1 %.2e T=5 %.2e | ids %.2e, x per id %.2e | ids T=3 %.2e, x per id %.2e | id -1 nonzero %" PRId64,
++            name.c_str(), n_mismatch, on_cpu.w.size(), e_ref[Y1], e_ref[Y5], e_ref[YID], e_ref[YIK], e_ref[YID3], e_ref[YIK3], n_nonzero);
++        if (backend) {
++            ok = ok && on_dev.supported && e_cpu_max <= tol_cpu;
++            if (on_dev.supported) {
++                printf(" | %s vs CPU %.2e", backend_name.c_str(), e_cpu_max);
++            } else {
++                printf(" | %s: not supported", backend_name.c_str());
++            }
++        }
++        printf(" | %s\n", ok ? "OK" : "FAIL");
++        worst_ref = std::max(worst_ref, e_ref_max);
++        worst_cpu = std::max(worst_cpu, e_cpu_max);
+         n_cases++;
+         n_fail += !ok;
++    }
+ 
+-        ggml_gallocr_free(galloc);
+-        ggml_backend_buffer_free(buf);
+-        ggml_free(ctx);
+-        ggml_free(ctx_in);
++    printf("%d cases, %d failed, worst mat-vec rel err %.2e (tolerance %.0e)\n", n_cases, n_fail, worst_ref, tol_ref);
++    if (backend) {
++        printf("%s: worst mat-vec rel err against the CPU %.2e (tolerance %.0e), all ops on the backend: %s\n",
++            backend_name.c_str(), worst_cpu, tol_cpu, n_fail == 0 ? "yes" : "see above");
++        ggml_backend_free(backend);
++    }
++    ggml_backend_free(cpu);
++    return n_cases > 0 && n_fail == 0 ? 0 : 1;
++}
++
++// time one mat-vec shape on random data: the best of several runs of a graph of n_ops equal mat-vecs
++static double bench_ms(ggml_backend_t backend, ggml_lamq_format fmt, int64_t m, int64_t n, int64_t n_tokens, int n_ops) {
++    ggml_init_params ip = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
++    ggml_context * ctx_in = ggml_init(ip);
++    ggml_context * ctx    = ggml_init(ip);
++
++    const bool   words  = fmt.kind != GGML_LAMQ_KIND_LM || fmt.k == 5;
++    const size_t row_nb = ggml_lamq_row_size(fmt, n);
++    ggml_tensor * codes  = ggml_new_tensor_2d(ctx_in, words ? GGML_TYPE_I32 : GGML_TYPE_I8, words ? row_nb / 4 : row_nb, m);
++    ggml_tensor * scales = ggml_new_tensor_1d(ctx_in, GGML_TYPE_F16, m);
++    ggml_tensor * table  = ggml_new_tensor_2d(ctx_in, fmt.kind == GGML_LAMQ_KIND_LM ? GGML_TYPE_F32 : GGML_TYPE_F16, fmt.g, (int64_t) 1 << fmt.log2_K);
++    ggml_tensor * x      = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, n, n_tokens);
++    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx_in, backend);
++    GGML_ASSERT(buf);
++
++    std::mt19937 rng(1234);
++    std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
++    for (ggml_tensor * t : { codes, scales, table, x }) {
++        std::vector<uint8_t> data(ggml_nbytes(t));
++        if (t->type == GGML_TYPE_F32) {
++            for (size_t i = 0; i < data.size() / 4; i++) {
++                const float v = uniform(rng);
++                memcpy(&data[4 * i], &v, 4);
++            }
++        } else if (t->type == GGML_TYPE_F16) {
++            for (size_t i = 0; i < data.size() / 2; i++) {
++                const ggml_fp16_t v = ggml_fp32_to_fp16(uniform(rng));
++                memcpy(&data[2 * i], &v, 2);
++            }
++        } else {
++            for (uint8_t & b : data) {
++                b = (uint8_t) rng();
++            }
++        }
++        ggml_backend_tensor_set(t, data.data(), 0, data.size());
++    }
++
++    ggml_cgraph * gf = ggml_new_graph(ctx);
++    for (int i = 0; i < n_ops; i++) {
++        ggml_tensor * y = ggml_lamq_mul_mat(ctx, codes, x, scales, table, nullptr, fmt);
++        GGML_ASSERT(ggml_backend_supports_op(backend, y));
++        ggml_build_forward_expand(gf, y);
++    }
++    ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
++    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc, gf));
++
++    double best = INFINITY;
++    for (int r = 0; r < 12; r++) {
++        const auto t0 = std::chrono::steady_clock::now();
++        GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
++        ggml_backend_synchronize(backend);
++        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++        if (r > 0) { // the first run compiles the pipeline
++            best = std::min(best, ms);
++        }
++    }
++
++    ggml_gallocr_free(galloc);
++    ggml_backend_buffer_free(buf);
++    ggml_free(ctx);
++    ggml_free(ctx_in);
++    return best / n_ops;
++}
++
++static int bench(const std::string & backend_name) {
++    ggml_backend_t backend = init_backend(backend_name);
++
++    struct { const char * name; ggml_lamq_format fmt; } formats[] = {
++        { "rtr1", { GGML_LAMQ_KIND_RTR, 1, 1, 12 } }, { "rtr2", { GGML_LAMQ_KIND_RTR, 2, 1, 12 } },
++        { "rtr3", { GGML_LAMQ_KIND_RTR, 3, 1, 12 } }, { "rtr4", { GGML_LAMQ_KIND_RTR, 4, 1, 12 } },
++        { "ht2",  { GGML_LAMQ_KIND_HT, 2, 4, 9 } },   { "ht3",  { GGML_LAMQ_KIND_HT, 3, 2, 10 } },
++        { "lm4",  { GGML_LAMQ_KIND_LM, 4, 1, 4 } },   { "lm5",  { GGML_LAMQ_KIND_LM, 5, 1, 5 } },
++        { "lm6",  { GGML_LAMQ_KIND_LM, 6, 1, 6 } },   { "lm8",  { GGML_LAMQ_KIND_LM, 8, 1, 8 } },
++    };
++    // the gate shape (a whole MoE side as one matrix), a Qwen4 expert side, a T = 5 batch
++    const int64_t shapes[][3] = { { 24576, 2304, 1 }, { 1024, 2048, 1 }, { 4096, 2048, 5 } };
++
++    for (const auto & f : formats) {
++        for (const auto & s : shapes) {
++            const double weights = (double) s[0] * s[1] * s[2];
++            const double ms1  = bench_ms(backend, f.fmt, s[0], s[1], s[2], 1);
++            const double ms16 = bench_ms(backend, f.fmt, s[0], s[1], s[2], 16);
++            printf("bench %-4s m=%-5" PRId64 " n=%-4" PRId64 " T=%" PRId64 " | 1 op: %.3f ms, %.1f G weights/s | 16 ops: %.3f ms each, %.1f G weights/s\n",
++                f.name, s[0], s[1], s[2], ms1, weights / ms1 / 1e6, ms16, weights / ms16 / 1e6);
++        }
+     }
+ 
+     ggml_backend_free(backend);
++    return 0;
++}
+ 
+-    printf("%d cases, %d failed, worst mat-vec rel err %.2e (tolerance %.0e)\n", n_cases, n_fail, worst, tol);
+-    return n_cases > 0 && n_fail == 0 ? 0 : 1;
++int main(int argc, char ** argv) {
++    if (argc < 2 || (std::string(argv[1]) == "--bench" && argc < 3)) {
++        fprintf(stderr, "usage: %s <golden dir> [backend name]\n       %s --bench <backend name>\n", argv[0], argv[0]);
++        return 1;
++    }
++    ggml_backend_load_all();
++    if (std::string(argv[1]) == "--bench") {
++        return bench(argv[2]);
++    }
++    return test(argv[1], argc > 2 ? argv[2] : "CPU");
+ }
