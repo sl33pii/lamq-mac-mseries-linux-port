@@ -90,7 +90,7 @@ Gates, disk and RAM use for each milestone are in PLAN.md. Effort is in working 
 | 6 | Expert store, synthetic split | 3 | PASS-with-notes | `lamq-vulkan` 4c6ba10; port dir `main` 7e64e6a, 7e056ea | PASS-with-notes (2026-12-10, round 1): gate re-run gives the executor's log byte for byte (160 checks); deviations (b) to (e) accepted; no silent-corruption path found in single-context use; the store was checked against the real pack's metadata; no blocking issue; notes in "Review M6" (note 1 matters for M9's prompt-speed gate) | Gate log `logs/m6_gate.log` (160 checks); re-runs `logs/m6_gate_m{0..5}_rerun.log`; stock check `logs/m6_stock_smoke.log`. Reviewer's re-run `logs/m6_gate_review.log`. Deviations accepted by the reviewer: check (2) on a second fixture, `n_ubatch` limited by the cache (notes under M6, ruling in "Review M6") |
 | 7 | Real Qwen4 pack: download, index, tensor checks | 2 | TODO | | | 18.56 GB download, not 14; check disk first |
 | 8 | Real Qwen4 on GPU vs reference | 3 | TODO | | | Pause and tell the user |
-| 9 | Speed, flash behaviour, quality (goal) | 3–5 | TODO | | | Pause and tell the user |
+| 9 | Speed, flash behaviour, quality (goal), plus `qwen4-chat` / `qwen4-server` launchers | 3–5 | TODO | | | Pause and tell the user |
 | 10 | Real Inkling 3.9 GB (optional) | 5 | TODO | | | |
 | 11 | Inkling flash split (optional) | 5–8 | TODO | | | |
 | 12 | Qwen3.5-4B LAMQ 2 pack, 1.2 GB (optional, user-requested) | ~2 | TODO | | | After M9; see PLAN.md §M12 |
@@ -490,6 +490,8 @@ Non-blocking notes:
 Smaller remarks: after a short read under `O_DIRECT` the next read is not aligned and aborts (`src/llama-lamq-store.cpp:102`); it cannot go wrong silently. Two contexts on one model would evict each other's experts between a lookup and its matmuls (the executor's note); the port uses one. The memory-fit pass still sees 0 bytes for packed tensors and slabs.
 
 ## Log (newest first)
+
+- 2026-12-10: User asked for launchers in M9: `tools/qwen4-chat` and `tools/qwen4-server`, with the expert cache sized from the GPU budget at start-up (PLAN.md §M9 addition). The GPU heap is 8.57 GiB and the budget was 4.27 GiB during the download, so whole-pack GPU residency (11.4 GB) is impossible.
 
 - 2026-12-10: Orchestrator: `tools/build.sh` now throttles to one core at 88 °C (was 95) and resumes under 78 °C (was 85), after the M6 build peaked at 93.1 °C (Review M6 note 5). Prefer an internal header over `include/llama.h` for new parameters, to avoid full rebuilds.
 

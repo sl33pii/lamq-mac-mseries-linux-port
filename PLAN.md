@@ -425,6 +425,19 @@ First whole model through the port. Uses the mini fixture (hidden 256, 6 layers,
 
 **M9 passing is the definition of done for the goal.**
 
+**M9 addition (user-requested 2026-12-10): launchers.** Two scripts in the port dir, so running Qwen4 is one command:
+- `tools/qwen4-chat [prompt…]`: interactive `llama-cli` chat (one-shot `llama-completion` when given a prompt) on the real split pack.
+- `tools/qwen4-server [port]`: `llama-server` bound to 127.0.0.1 (default port 8080), with the web chat and the OpenAI-compatible API.
+
+Both scripts:
+- locate the built binaries, the index GGUF and the pack from the port dir, with environment overrides;
+- set `-ngl`, router mode, context and threads to the values M9 measured;
+- **size the expert cache at start-up from the GPU's current budget.** Read the Vulkan heap budget (`vulkaninfo`, or a small query in a llama.cpp tool), subtract the measured resident and KV use plus a safety margin of about 0.75 GiB, clamp between the 1 GiB default and the best size M9 measured, and print the choice. `--lamq-cache-mib` overrides it;
+- run under `systemd-run --user --scope` with a CPU quota (4 cores) and a memory cap matching M8's measured host use plus margin, as the heat and RAM rules require;
+- print one line of store statistics on exit.
+
+Gate addition: (L1) `tools/qwen4-chat "What is 17 * 23?"` answers coherently and exits 0. (L2) `tools/qwen4-server` starts; `curl` to `/v1/chat/completions` returns a coherent reply; the server stops cleanly. (L3) With `LAMQ_GPU_BUDGET_MIB` forced low and high, the chosen cache size changes as expected and never goes below 1 GiB. Document usage in README.md.
+
 ### M10 (optional, after the goal). Real Inkling packs — 5 days
 
 | | |
