@@ -10,7 +10,7 @@
 # (4) The same three checks on the fixture in the v3 layout (convert_row_groups): once as LAMQ converts it
 #     ("rg": every expert still in one format) and once with mixed formats inside an expert and float16
 #     column scales as input signs ("rg-mixed").
-# Beside the gate: for (1) also max |difference| / max |logit| < 1e-3; no op of the LAMQ graph leaves the
+# Beside the gate: for (1) and (2) also max |difference| / max |logit| < 1e-3; no op of the LAMQ graph leaves the
 # GPU (graph splits); the three layouts give different logits where they should.
 # LAMQ_GATE_KEEP=1 keeps the fixtures, GGUFs and logits in out/m4_gate.
 set -u
@@ -72,7 +72,7 @@ for layout in v1 rg rg-mixed; do
     # the max relative difference is not in the plan's gate: it is the sharper figure on this fixture, whose
     # logits are nearly flat (one flipped code bit moves it to 2e-3 and the KL only to 8e-8)
     compare "$OUT/$layout.twin_cpu.npy" "$OUT/$layout.lamq_cpu.npy"    "$layout (1) LAMQ CPU vs dense twin CPU" 1e-3 11 1e-3
-    compare "$OUT/$layout.lamq_cpu.npy" "$OUT/$layout.lamq_vk.npy"     "$layout (2) LAMQ Vulkan vs LAMQ CPU" 1e-3 11 -
+    compare "$OUT/$layout.lamq_cpu.npy" "$OUT/$layout.lamq_vk.npy"     "$layout (2) LAMQ Vulkan vs LAMQ CPU" 1e-3 11 1e-3
     compare "$OUT/$layout.lamq_vk.npy"  "$OUT/$layout.lamq_vk_dec.npy" "$layout (3) LAMQ Vulkan decode vs one batch" - - 1e-3
 
     echo "  for scale, the stock graph on the same fixture (not part of the gate):"

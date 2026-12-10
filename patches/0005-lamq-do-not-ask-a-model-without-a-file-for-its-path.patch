@@ -1,0 +1,40 @@
+From c5fd8fdfe152ed30b5dbbcd017ca365e5c6d790d Mon Sep 17 00:00:00 2001
+From: sl33pii <45739759+sl33pii@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:38:10 -0300
+Subject: [PATCH 5/5] lamq: do not ask a model without a file for its path
+
+Models made with llama_model_init_from_user have no file; the index loader took
+files.at(0) for every model. The path is only needed to find the pack directory.
+---
+ src/llama-lamq.cpp  | 3 +++
+ src/llama-model.cpp | 3 ++-
+ 2 files changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/llama-lamq.cpp b/src/llama-lamq.cpp
+index 2c81fa5..ce0f433 100644
+--- a/src/llama-lamq.cpp
++++ b/src/llama-lamq.cpp
+@@ -295,6 +295,9 @@ std::unique_ptr<llama_lamq_index> llama_lamq_index::load(const gguf_context * me
+             dir = env;
+         }
+         if (dir.empty() || dir[0] != '/') {
++            if (path_gguf.empty()) {
++                throw std::runtime_error("lamq: an index that is not loaded from a file needs an absolute lamq.pack_dir or LLAMA_LAMQ_PACK_DIR");
++            }
+             const size_t slash = path_gguf.find_last_of('/');
+             dir = (slash == std::string::npos ? std::string(".") : path_gguf.substr(0, slash)) + "/" + dir;
+         }
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index eaf8205..72ef8b2 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1618,7 +1618,8 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
+     load_hparams_hadamard(ml);
+ 
+     // an index GGUF of a LAMQ pack: the packed weights are not tensors of the GGUF, see create_tensor()
+-    lamq_index = llama_lamq_index::load(ml.metadata, ml.files.at(0)->path());
++    // a model that is not loaded from a file (llama_model_init_from_user) has no path
++    lamq_index = llama_lamq_index::load(ml.metadata, ml.files.empty() ? std::string() : ml.files.at(0)->path());
+     if (lamq_index && params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+         throw std::runtime_error("LLAMA_SPLIT_MODE_TENSOR is not supported for LAMQ packs, use -sm layer");
+     }

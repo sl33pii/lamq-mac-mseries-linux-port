@@ -80,7 +80,7 @@ Gates, disk and RAM use for each milestone are in PLAN.md. Effort is in working 
 | 1 | Packed mat-vec, CPU | 1.5 | PASS-with-notes | `lamq-vulkan` d2342bb | PASS-with-notes (2026-12-10, round 1): gate re-run reproduces every number; no blocking issue; notes in "Review M0+M1" | Gate log `logs/m1_gate.log` |
 | 2 | Packed mat-vec, Vulkan | 2 | PASS-with-notes | `lamq-vulkan` ad7fe8d; port dir `main` 612172b | PASS-with-notes (2026-12-10, round 1): gate re-run reproduces every number; non-zero offsets and all 12 shader variants checked separately; no blocking issue; notes in "Review M2" | Gate log `logs/m2_gate.log`; M1 re-run `logs/m2_gate_m1_rerun.log` |
 | 3 | Rotations, adapters, graph hooks | 1.5 | PASS-with-notes | `lamq-vulkan` 96b3a53; port dir `main` ce02b98 | PASS-with-notes (2026-12-10, round 1): all three gates re-run and reproduce every number; a negative check shows the Vulkan rotation is live; stock model output identical to the baseline build; no blocking issue; notes in "Review M3" (note 1 has to be fixed at the start of M4) | Gate log `logs/m3_gate.log`; re-runs `logs/m3_gate_m1_rerun.log`, `logs/m3_gate_m2_rerun.log` |
-| 4 | Inkling synthetic pack end to end | 3 | BLOCK | `lamq-vulkan` e641992; port dir `main` 3ae7f36 | BLOCK (2026-12-10, round 1), one issue: `src/llama-model.cpp:1621` breaks stock models loaded without a file (`llama_model_init_from_user`; `test-llama-archs` fails for every architecture). One-line fix. Everything else is at PASS-with-notes: the gate re-run reproduces every number, and a negative check shows what Vulkan can and cannot see; notes in "Review M4" | Gate log `logs/m4_gate.log`; re-runs `logs/m4_gate_m{1,2,3}_rerun.log`; smoke `logs/m4_smoke_*.out` |
+| 4 | Inkling synthetic pack end to end | 3 | REVIEW (round 2) | `lamq-vulkan` c5fd8fd (fix on top of e641992); port dir `main` 3ae7f36 + the round-2 commit | BLOCK (2026-12-10, round 1), one issue: `src/llama-model.cpp:1621` breaks stock models loaded without a file (`llama_model_init_from_user`; `test-llama-archs` fails for every architecture). One-line fix. Everything else is at PASS-with-notes: the gate re-run reproduces every number, and a negative check shows what Vulkan can and cannot see; notes in "Review M4" | Gate log `logs/m4_gate.log`; re-runs `logs/m4_gate_m{1,2,3}_rerun.log`; smoke `logs/m4_smoke_*.out`, `logs/m4_stock_smoke.log`. Round 2: the blocking issue is fixed, see "M4, review round 1 fixes" |
 | 5 | Qwen4 synthetic whole pack | 4 | TODO | | | Likely to overrun; tests the stock qwen4exp ops on Vulkan |
 | 6 | Expert store, synthetic split | 3 | TODO | | | Likely to overrun |
 | 7 | Real Qwen4 pack: download, index, tensor checks | 2 | TODO | | | 18.56 GB download, not 14; check disk first |
@@ -190,6 +190,12 @@ Gates, disk and RAM use for each milestone are in PLAN.md. Effort is in working 
 - **Small change to stock code:** `llm_graph_input_embd::set_input` skips the token ids when their tensor is not in the graph (`src/llama-graph.cpp:155`). The stock Gemma run is unchanged.
 - **Regression:** `gate_m1.sh`, `gate_m2.sh`, `gate_m3.sh` pass with the same PASS lines as at M3 (31/31, worst 3.56e-07; 31/31 on Vulkan0, worst 3.76e-07, rtr2 58.3 G weights/s; rotations 1.87e-07, Paley 4.22e-07). Stock `stock_Q4_K_M.gguf` (`-ngl 99 -t 4 -c 1024 -b 64 -n 48 --temp 0`): the port build and `~/src/llama.cpp/build` write the same 258 bytes, 56.3 tokens/s each.
 - **Not done / not tested:** speed (M9). The real Inkling packs' steering names, tokenizer and float16 steering. Paley widths in a whole model (the fixture's widths are powers of two; a Paley rotation would run on the CPU and copy its input there). Memory estimates in the fit pass do not count the packed tensors. A pack whose `.npz` is compressed is refused. /home has 62 GB free; gates stayed under 60 °C.
+
+**M4, review round 1 fixes**
+- **Blocking issue 1:** `src/llama-model.cpp:1622` passes an empty path when the model has no file (`llama_model_init_from_user`). `llama_lamq_index::load` returns before it looks at the path for any model without `lamq.format`; an index without a file needs an absolute `lamq.pack_dir` or `LLAMA_LAMQ_PACK_DIR` and says so (`src/llama-lamq.cpp:299`). Commit c5fd8fd.
+- **Note 1:** check (2) of `tests/gate_m4.sh` also requires max relative difference < 1e-3 (Vulkan against the CPU): 6.80e-04, 6.80e-04, 8.57e-04. The gate now has 66 checks.
+- **Note 3:** `tests/stock_smoke.sh` is new: it fails if a source is newer than the test binaries, then runs `test-llama-archs -a '^llama$' -b CPU`, `test-quantize-target`, `test-kv-cache`, and compares 48 greedy tokens of the stock Gemma file with the unmodified build. All pass after a full `tools/build.sh 2` (`logs/m4_stock_smoke.log`). **Run it with the gates at the end of every milestone, after a full build.**
+- `gate_m4.sh` re-run: PASS, 66/66, numbers unchanged (`logs/m4_gate.log`). `gate_m1.sh` to `gate_m3.sh`: PASS.
 
 **Review M0+M1** (reviewer, 2026-12-10, round 1). Verdict: **M0 PASS, M1 PASS-with-notes.**
 
@@ -319,6 +325,8 @@ Smaller remarks: the dense twin decodes with LAMQ's own `reference.py` classes a
 
 ## Log (newest first)
 
+- 2026-12-10: Executor fixed the M4 round-1 block: a model without a file (`llama_model_init_from_user`) loads again (`src/llama-model.cpp:1622`, llama.cpp c5fd8fd). After a full build, `test-llama-archs -a '^llama$' -b CPU` (2/2), `test-quantize-target` and `test-kv-cache` pass, and the stock Gemma output still equals the baseline's; these are now `tests/stock_smoke.sh`. `gate_m4.sh` passes with 66 checks (check (2) now also limits the max relative difference: 6.8e-04 to 8.6e-04 against 1e-3); `gate_m1.sh` to `gate_m3.sh` pass. 62 GB free.
+
 - 2026-12-10: Reviewer finished M4, round 1: **BLOCK** on one issue. `src/llama-model.cpp:1621` (`ml.files.at(0)`) makes every stock model that is loaded without a file fail (`llama_model_init_from_user`; `test-llama-archs` and `test-quantize-target` fail on the port build and pass against the unmodified libraries). One-line fix. The rest is at PASS-with-notes: `gate_m4.sh` re-run twice and `gate_m1.sh` to `gate_m3.sh` once, all reproduce the logged numbers; the stock Gemma GGUF gives the same 258 bytes on both builds; a missing or short pack file gives a clean error. Negative check with 11 one-value changes to the pack: Vulkan shows each as the CPU does (signs 2.5e-02 to 2.1e-01, single codes and scales 1.3e-03 to 4e-03, clean 6.9e-04), but the gate's Vulkan check, KL and top-1 only, would pass 10 of them if only Vulkan had the error. Steering renames read independently: no mismatch. Hard rules hold; 62 GB free; peak 66.0 °C. Notes and M5 gate advice under "Review M4" and "Next step".
 
 - 2026-12-10: Executor finished M4, gate passes (`logs/m4_gate.log`): the synthetic Inkling pack runs from its own files through an index GGUF. In all three layouts (v1, v3 row groups, v3 with mixed formats): LAMQ on the CPU against the dense twin KL ≤ 1.3e-10, top-1 12/12, max relative difference ≤ 1.0e-04; Vulkan against the CPU KL ≤ 2.5e-08, top-1 12/12; decode against one batch on Vulkan ≤ 7.84e-04 (limit 1e-3; the stock graph of the twin is at 1.5e-03 to 1.9e-03 in the same comparison). Review M3 notes 1, 2, 3 and 5 done. `gate_m1.sh` to `gate_m3.sh` re-run and pass unchanged; the stock Gemma output equals the baseline build's. llama.cpp `lamq-vulkan` at e641992. /home has 62 GB free; peak 88.7 °C during the full build.
@@ -345,14 +353,9 @@ Smaller remarks: the dense twin decodes with LAMQ's own `reference.py` classes a
 
 ## Next step
 
-**Executor fixes the M4 blocking issue** (round 2 is then a five-minute check):
-1. `src/llama-model.cpp:1621`: do not call `ml.files.at(0)` when `ml.files` is empty (pass an empty path; a LAMQ index without a file can throw where the pack directory is resolved).
-2. Full `tools/build.sh 2`, so the stock test binaries match the headers.
-3. Show: `build/bin/test-llama-archs -a '^llama$' -b CPU` passes (better: also `inkling2` and `qwen4exp`), `test-quantize-target` passes, `gate_m1.sh` to `gate_m4.sh` pass, the stock Gemma smoke output is unchanged.
-4. Cheap and worth doing in the same commit: `max_rel < 1e-3` on check (2) of `gate_m4.sh` (Review M4 note 1) and the null test of note 5.
-5. Commit, `tools/export_patches.sh`, commit the port dir. Then the reviewer (or the orchestrator) confirms step 3 and sets M4 to PASS-with-notes.
+**Reviewer round 2 for M4**: check the fix (llama.cpp `e641992..c5fd8fd`, `patches/0005`; `tests/stock_smoke.sh`, the changed line of `tests/gate_m4.sh`). `tests/stock_smoke.sh` and `tests/gate_m4.sh` are the two commands to re-run.
 
-**Then the executor takes M5** (Qwen4 synthetic whole pack). It reuses `LamqIndex` and the loader; new are the safetensors byte ranges, per-expert signs from bit-packed tensors, adapters, row scales, `nvfp4r`, embedding buckets with `fp16` / `mean` / `zero`, and the PLE reader.
+Then the executor takes M5** (Qwen4 synthetic whole pack). It reuses `LamqIndex` and the loader; new are the safetensors byte ranges, per-expert signs from bit-packed tensors, adapters, row scales, `nvfp4r`, embedding buckets with `fp16` / `mean` / `zero`, and the PLE reader.
 
 **Gate advice for M5** (from the M4 negative check; the plan's checks stay, these are added):
 - **Gate the max relative logit difference, not only KL and top-1.** On a flat-logit fixture KL and top-1 passed 10 of 11 deliberately broken packs, on the CPU and on Vulkan.
