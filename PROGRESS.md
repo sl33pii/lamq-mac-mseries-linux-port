@@ -79,7 +79,7 @@ Gates, disk and RAM use for each milestone are in PLAN.md. Effort is in working 
 | 0 | Workspace, baseline, references | 0.5 | PASS | `lamq-vulkan` @ 0bc838c (no llama.cpp change); files in `port/tools`, `port/tests` | PASS (2026-12-10, round 1): gate re-run passes, both gate deviations accepted | Reviewed together with M1. Gate log `logs/m0_gate.log` |
 | 1 | Packed mat-vec, CPU | 1.5 | PASS-with-notes | `lamq-vulkan` d2342bb | PASS-with-notes (2026-12-10, round 1): gate re-run reproduces every number; no blocking issue; notes in "Review M0+M1" | Gate log `logs/m1_gate.log` |
 | 2 | Packed mat-vec, Vulkan | 2 | PASS-with-notes | `lamq-vulkan` ad7fe8d; port dir `main` 612172b | PASS-with-notes (2026-12-10, round 1): gate re-run reproduces every number; non-zero offsets and all 12 shader variants checked separately; no blocking issue; notes in "Review M2" | Gate log `logs/m2_gate.log`; M1 re-run `logs/m2_gate_m1_rerun.log` |
-| 3 | Rotations, adapters, graph hooks | 1.5 | REVIEW | `lamq-vulkan` 96b3a53; port dir `main` (the commit that adds `tests/gate_m3.sh`) | | Gate log `logs/m3_gate.log`; re-runs `logs/m3_gate_m1_rerun.log`, `logs/m3_gate_m2_rerun.log` |
+| 3 | Rotations, adapters, graph hooks | 1.5 | PASS-with-notes | `lamq-vulkan` 96b3a53; port dir `main` ce02b98 | PASS-with-notes (2026-12-10, round 1): all three gates re-run and reproduce every number; a negative check shows the Vulkan rotation is live; stock model output identical to the baseline build; no blocking issue; notes in "Review M3" (note 1 has to be fixed at the start of M4) | Gate log `logs/m3_gate.log`; re-runs `logs/m3_gate_m1_rerun.log`, `logs/m3_gate_m2_rerun.log` |
 | 4 | Inkling synthetic pack end to end | 3 | TODO | | | |
 | 5 | Qwen4 synthetic whole pack | 4 | TODO | | | Likely to overrun; tests the stock qwen4exp ops on Vulkan |
 | 6 | Expert store, synthetic split | 3 | TODO | | | Likely to overrun |
@@ -203,11 +203,43 @@ Non-blocking notes (address only if cheap):
 
 Smaller remarks: only subgroup size 32 can be tried on this machine, and the pipelines are only created with full subgroups and `subgroupAdd`, which is the right guard; the negative-id path writes zeros from lanes 0–3, so it needs a subgroup of at least 4; the bench times `graph_compute` + `synchronize`, and the times scale with format and size as real work would (ht3 1.29 ms, ht2 0.42 ms for the same shape). `~/src/llama.cpp` has an untracked file `COMMIT` dated 2026-12-09 22:01, older than the port. The offset test's deliberate abort left one 1 MB core dump in systemd-coredump.
 
+**Review M3** (reviewer, 2026-12-10, round 1). Verdict: **PASS-with-notes.**
+
+Blocking issues: none. Note 1 is a real abort, but in code that no model reaches yet; it has to be fixed at the start of M4.
+
+What was re-run (existing binaries, no rebuild, under `CPUQuota=200%`, `MemoryMax=5G`, `MemorySwapMax=0`):
+- `tests/gate_m3.sh`: PASS, output identical to `logs/m3_gate.log` line for line. Rotations n = 256–8192: worst 1.87e-07 on the CPU and on Vulkan0. Paley widths on the CPU: worst 4.22e-07. Whole linear (512, 2048) on Vulkan0: rtr3 1.09e-06, lm6 7.28e-07.
+- `tests/gate_m1.sh`: PASS, 31/31, worst 3.56e-07, identical to `logs/m3_gate_m1_rerun.log`. `tests/gate_m2.sh`: PASS, 31/31 on Vulkan0, worst 3.76e-07; every line but the timings equals `logs/m3_gate_m2_rerun.log`; rtr2 58.1 G weights/s (logged 58.2; gate 30).
+- The binaries the gates use are not stale: the worktree is clean at 96b3a53 and no source is newer than the libraries or the two test programs.
+- **Negative check: the Vulkan rotation is live and compared.** A temporary copy of `test-lamq-rot.cpp` in `/tmp` changed the inputs of the Vulkan0 run only. Each change fails all 8 power-of-two rotation cases with exit 1 (the figures are the worst error of a case against the reference):
+  - one flipped sign of the plain rotation: 2.1e-01 to 1.7. Per output, looked at for n = 256, n = 8,192 and the block-16 case: IN and OUT move, the id outputs stay at 0;
+  - one flipped sign of one slot: 2.8e-01 to 1.5; in the same three cases only the two id outputs move;
+  - two swapped ids: 1.7 to 2.0;
+  - the −1 id replaced by a real slot: the "id −1 nonzero" count goes from 0 to 2 × n;
+  - x scaled by 1 + 3e-4: every case fails at 3.00e-04. Scaled by 1 + 3e-5: every case passes at 3.0e-05, so the threshold is where the gate says.
+  - The same copy shows the linear and MoE cases are live on Vulkan0: a flipped input sign, a flipped output sign, one row scale times 1.01, one flipped adapter value, a flipped per-expert output sign and two swapped slot-map entries each fail their case (2.0e-03 to 1.2).
+  - The CPU and Vulkan0 rotations agreeing bit for bit is therefore real: both run the same float32 butterflies in the same order.
+- **The reference is LAMQ's own code**, not the port: `codec.fwht_pow2_np` for the power-of-two widths (cross-checked in the tool against `formats.rht_in` / `rht_out` and `_block16_rht_in`), `formats._rht_in` / `_rht_out` with `hadamard_factors_np` for the Paley widths, `formats.effective_weight` for the linears (cross-checked against `PackedQwen4Linear` at 1e-5). Six golden rotations recomputed from the textbook definition (an explicit Sylvester matrix, and Sylvester ⊗ Paley built from the quadratic character) agree within 3.4e-07.
+- **Gate coverage against PLAN M3:** the six power-of-two widths are exactly the Qwen4 ones (PLAN §1: 256–8192), with f32, f16 and i8 signs between them, plus the block-16 form of `nvfp4r`. The order rotate in → mat-vec → rotate out → row scale → adapter on the unrotated input is the one in `PackedQwen4Linear._post` (`runtime_cuda/qwen4/model.py:255-261`) and in `llama_lamq_build_mm`. The gate script takes the figures it compares from the test's output and uses the plan's limits.
+- **Stock models are unaffected.** With an empty table `llama_lamq::find` returns at once and both hooks run the old code unchanged (`src/llama-graph.cpp:1912`, `:1991`). `llama-completion` with `stock_Q4_K_M.gguf` (Gemma 4 E2B, `-ngl 99 -t 4 -c 1024 -b 64 -n 48 --temp 0`): the port build and the unmodified build in `~/src/llama.cpp/build` write the same 48 tokens byte for byte, at 57.6 and 57.5 tokens/s.
+- Hard rules hold: nothing pushed (the executor's ce02b98 is ahead of `origin/main`; `lamq-vulkan` has no upstream), no attribution in the two new commits or their diffs, `master` in `~/src/llama.cpp` still 0bc838c, `~/src/lookatmyquant` unchanged, `patches/0003` equals commit 96b3a53, 62 GB free. Peak temperature during the review: 67.2 °C. No core dump and no file left behind.
+
+Non-blocking notes:
+1. **Fix first in M4: `llama_lamq_build_mm_id` aborts on the input the stock MoE builder gives it.** `build_moe_ffn` reshapes the activation to `[n_embd, 1, n_tokens]` (`src/llama-graph.cpp:2613`) and passes that to the gate/up side (`:2629`, `:2644`, `:2653`); only the down side gets `[n, n_expert_used, n_tokens]`. The function asserts `cur->ne[1] == ids->ne[0]` (`src/llama-lamq.cpp:59`), and `ggml_lamq_mul_mat` takes a shared activation only as `[n, n_tokens]`. Reproduced with a scratch program: `[n, 4, 3]` builds, `[n, 1, 3]` and `[n, 1, 1]` with 4 ids abort at that line. Both Inkling and Qwen4 go through `build_moe_ffn`. Fix: when `cur->ne[1] == 1`, reshape to `[n, n_tokens]` if the input signs are shared, or repeat over the ids if a part has its own input signs; and add that shape to the `exp` case of `test-lamq-rot` (it only passes one x per id today).
+2. **The stock MoE cache still sees the handles.** `build_moe_ffn` calls `moe_cache->build_lookup` with the handle tensors before the hook runs (`src/llama-graph.cpp:2610`), and the hook then ignores `slots` and `cached`. Harmless while the cache is off. M4 should make LAMQ models refuse or disable the MoE cache rather than leave it to M6. User LoRA on a LAMQ expert is ignored without a message; on a dense LAMQ weight it is still added.
+3. **The tool binaries are older than the libraries.** `llama-completion`, `llama-cli` and the rest date from the M1 build; M2 and M3 rebuilt only the libraries and the two tests. They still run against the new shared libraries (the smoke test above), but M4 should start with a full `tools/build.sh 2`. Ninja also wants to re-run CMake first, which is the step that failed once for the executor.
+4. **The rotation shader takes the whole 32 KB of shared memory**, whatever n is: `sh[N_MAX]` with N_MAX = 8,192 (`lamq_rot.comp:41`, `ggml-vulkan.cpp:4346`). It works on this driver, and the n = 8,192 case is among those the negative check failed, so it is really computed. A column is one workgroup, so more than 65,535 columns go to the CPU, as with the mat-vec. If a driver update breaks it, a second pipeline with a smaller N_MAX for n ≤ 2,048 is the cheap way out.
+5. **Paths of the two build functions that nothing runs yet:** a non-contiguous `cur` or `ids` (the `ggml_cont` calls), `cur` with more than two dimensions, a dense part with its own input signs (head buckets), and weights shared from another context (`find` looks only in `model.lamq`, where `get_weight_scale` also asks `ctx_other`'s model). The M4 whole-model gates cover the first three.
+
+Smaller remarks: an expert that is in no part gives zeros without a message, which M6 has to rule out for cold experts. Several dense parts are joined by a chain of `ggml_concat`, one copy each (M9, if head buckets show up in the profile). The stock smoke test needs `-c 1024 -b 64`: GPU buffers count against `MemoryMax=5G`, and the default context fails to allocate under it, in the unmodified build too.
+
 **Heat.** `cmake --build -j 4` at `CPUQuota=400%` pushed Tp0b to 97–107 °C within minutes (peak 106.6 °C, one sample; four of 44 samples above 95 °C over the whole run). Throttling the scope to 200% brought it to 75–85 °C. Full rebuilds after a `ggml.h` change should use `-j 3` / `CPUQuota=300%` or less: that run stayed at 90–96 °C with one 98.9 °C sample. Temperature samples: `logs/temps.log`.
 
 **Disk.** `df` showed 47 GB free at the start of the run and 62 GB twenty minutes later. The executor deleted nothing; something else freed about 15 GB.
 
 ## Log (newest first)
+
+- 2026-12-10: Reviewer finished M3, round 1: **PASS-with-notes**, no blocking issues. `gate_m3.sh`, `gate_m1.sh` and `gate_m2.sh` re-run with the existing binaries and reproduce the executor's numbers (rotations 1.87e-07 on CPU and Vulkan0, Paley 4.22e-07, whole linear 1.09e-06 and 7.28e-07; 31/31 twice; rtr2 58.1 G weights/s). A negative check on a temporary copy of the test showed the Vulkan rotation, linear and MoE comparisons are live, with the threshold at 1e-4. A stock Gemma GGUF gives the same 48 tokens on the port build and on the unmodified build. Hard rules hold; 62 GB free; peak 67.2 °C. Five notes under "Review M3"; note 1 (`llama_lamq_build_mm_id` aborts on the `[n_embd, 1, n_tokens]` input of `build_moe_ffn`) has to be fixed at the start of M4. Next: executor on M4.
 
 - 2026-12-10: Executor finished M3, gate passes (`logs/m3_gate.log`): rotations n = 256–8192 within 1.9e-07 on CPU and Vulkan0, Paley widths on the CPU within 4.2e-07, whole linear (512, 2048) on Vulkan0 within 1.09e-06 (rtr3) and 7.28e-07 (lm6) of the effective weight. `gate_m1.sh` and `gate_m2.sh` re-run and pass (31/31 each, worst 3.56e-07 and 3.76e-07, rtr2 58.2 G weights/s). llama.cpp `lamq-vulkan` at 96b3a53. Review M2 notes 1 and 2 folded in. /home has 62 GB free; peak 86.5 °C during the build.
 
@@ -229,6 +261,9 @@ Smaller remarks: only subgroup size 32 can be tried on this machine, and the pip
 
 ## Next step
 
-**Reviewer checks M3** (rotations, adapters, graph hooks; PLAN.md §M3): llama.cpp `lamq-vulkan` ad7fe8d..96b3a53, gate `tests/gate_m3.sh`, notes under "M3" above. After a pass, the executor takes M4 (Inkling synthetic pack end to end), which adds the loader that fills `llama_model::lamq`.
+**Executor takes M4** (Inkling synthetic pack end to end; PLAN.md §M4): the converter, the loader that fills `llama_model::lamq`, the hooks for the Inkling linears and MoE sides, `lamq-logits` and the dense twin. Before anything else:
+- Run a full `tools/build.sh 2`: the tool binaries are from the M1 build ("Review M3" note 3).
+- Fix `llama_lamq_build_mm_id` for the shared activation `[n_embd, 1, n_tokens]` that `build_moe_ffn` passes on the gate/up side, and add that shape to `test-lamq-rot` ("Review M3" note 1).
+- Keep the stock MoE cache off for LAMQ models ("Review M3" note 2).
 
 Before M7 (18.56 GB download), check `df -h /home`. Free space is 62 GB now, which leaves about 43 GB afterwards, above the 25 GB floor.
