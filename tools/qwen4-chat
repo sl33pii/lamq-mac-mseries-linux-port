@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Chat with Qwen4-35B-A3B (LookAtMyQuant split pack) on the GPU.
+#
+#   tools/qwen4-chat                          interactive chat (llama-cli)
+#   tools/qwen4-chat "What is 17 * 23?"       one answer on stdout, then exit (llama-completion)
+#   tools/qwen4-chat "Write a haiku" -n 64    arguments from the first one that starts with "-" go to llama.cpp
+#
+# The answer is greedy unless a --temp is given. Thinking is off unless LAMQ_REASONING=on (or auto).
+# The expert cache is sized from the GPU's current budget; see tools/qwen4-common.sh for the environment.
+. "$(dirname "$0")/qwen4-common.sh"
+
+prompt=""
+while [ $# -gt 0 ]; do
+    case "$1" in -*) break ;; esac
+    prompt="${prompt:+$prompt }$1"; shift
+done
+lamq_setup "$@"
+rea="${LAMQ_REASONING:-off}"
+
+if [ -z "$prompt" ]; then
+    # shellcheck disable=SC2086
+    lamq_run llama-cli $COMMON --reasoning "$rea" "$@"
+    exit $?
+fi
+
+log="$(mktemp "${TMPDIR:-/tmp}/qwen4-chat.XXXXXX")"
+trap 'rm -f "$log"' EXIT
+# shellcheck disable=SC2086
+lamq_run llama-completion $COMMON --jinja --reasoning "$rea" -cnv -st --no-display-prompt --temp 0 -n "${LAMQ_PREDICT:-512}" \
+    -p "$prompt" "$@" 2> "$log" < /dev/null | sed -u -e 's/ \[end of text\]$//' -e '/^> EOF by user$/d'
+rc=${PIPESTATUS[0]}
+echo >&2
+if [ "$rc" -ne 0 ]; then
+    echo "$(basename "$0"): llama-completion failed with exit code $rc; the end of its log:" >&2
+    tail -n 15 "$log" >&2
+fi
+grep -a 'eval time' "$log" | sed 's/^.*common_perf_print: *//' >&2
+grep -a '^lamq store' "$log" | tail -n 1 >&2
+exit "$rc"

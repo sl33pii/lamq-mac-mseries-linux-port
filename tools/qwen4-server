@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Serve Qwen4-35B-A3B (LookAtMyQuant split pack) on the GPU with llama-server, on this machine only.
+#
+#   tools/qwen4-server [port] [llama-server arguments]      default port 8080
+#
+#   http://127.0.0.1:8080/                         the web chat
+#   http://127.0.0.1:8080/v1/chat/completions      OpenAI-compatible API
+#   http://127.0.0.1:8080/v1/messages              Anthropic-compatible API
+#
+# One request at a time (one slot); thinking is off unless LAMQ_REASONING=on (or auto), or the request asks
+# for it. Stop it with Ctrl-C or SIGTERM; it prints the expert store's statistics on the way out.
+# The expert cache is sized from the GPU's current budget; see tools/qwen4-common.sh for the environment.
+. "$(dirname "$0")/qwen4-common.sh"
+
+port="${LAMQ_PORT:-8080}"
+case "${1:-}" in ''|-*) ;; *[!0-9]*) die "the first argument is the port, or an argument for llama-server: $1" ;; *) port="$1"; shift ;; esac
+lamq_setup "$@"
+echo "$(basename "$0"): http://${LAMQ_HOST:-127.0.0.1}:$port/ (web chat, /v1/chat/completions, /v1/messages)" >&2
+# No prompt cache in host memory: the scope's memory limit has no room for it.
+# shellcheck disable=SC2086
+lamq_run llama-server $COMMON --host "${LAMQ_HOST:-127.0.0.1}" --port "$port" -np 1 --cache-ram 0 \
+    --jinja --reasoning "${LAMQ_REASONING:-off}" -a "${LAMQ_ALIAS:-qwen4-35b-a3b}" "$@"

@@ -1,0 +1,249 @@
+{
+ "problems": 26,
+ "correct": 25,
+ "gate": 24,
+ "pass": false,
+ "decode_tok_s": 6.53,
+ "prompt_tok_s": 26.23,
+ "predicted_tokens": 3411,
+ "prompt_tokens": 2809,
+ "truncated": [],
+ "peak_temp_c": 69.2,
+ "settings": "tools/qwen4-server defaults: stock routers, cache 768 MiB, -c 4096 -ub 512, direct I/O, thinking off",
+ "results": [
+  {
+   "index": 0,
+   "target": "18",
+   "value": 18.0,
+   "how": "####",
+   "correct": true,
+   "tokens": 118,
+   "finish": "stop"
+  },
+  {
+   "index": 1,
+   "target": "3",
+   "value": 3.0,
+   "how": "####",
+   "correct": true,
+   "tokens": 53,
+   "finish": "stop"
+  },
+  {
+   "index": 2,
+   "target": "70000",
+   "value": 70000.0,
+   "how": "####",
+   "correct": true,
+   "tokens": 175,
+   "finish": "stop"
+  },
+  {
+   "index": 3,
+   "target": "540",
+   "value": 540.0,
+   "how": "####",
+   "correct": true,
+   "tokens": 51,
+   "finish": "stop"
+  },
+  {
+   "index": 4,
+   "target": "20",
+   "value": 20.0,
+   "how": "####",
+   "correct": true,
+   "tokens": 95,
+   "finish": "stop"
+  },
+  {
+   "index": 5,
+   "target": "64",
+   "value": 64.0,
+   "how": "####",
+   "correct": true,
+   "tokens": 145,
+   "finish": "stop"
+  },
+  {
+   "index": 6,
+   "target": "260",
+   "value": 260.0,
+   "how": "####",
+   "correct": true,
+   "tokens": 101,
+   "finish": "stop"
+  },
+  {
+   "index": 7,
+   "target": "160",
+   "value": 160.0,
+   "how": "####",
+   "correct": true,
+   "tokens": 171,
+   "finish": "stop"
+  },
+  {
+   "index": 8,
+   "target": "45",
+   "value": 45.0,
+   "how": "####",
+   "correct": true,
+   "tokens": 195,
+   "finish": "stop"
+  },
+  {
+   "index": 9,
+   "target": "460",
+   "value": 460.0,
+   "how": "####",
+   "correct": true,
+   "tokens": 139,
+   "finish": "stop"
+  },
+  {
+   "index": 10,
+   "target": "366",
+   "value": 366.0,
+   "how": "####",
+   "correct": true,
+   "tokens": 138,
+   "finish": "stop"
+  },
+  {
+   "index": 11,
+   "target": "694",
+   "value": 694.0,
+   "how": "####",
+   "correct": true,
+   "tokens": 99,
+   "finish": "stop"
+  },
+  {
+   "index": 12,
+   "target": "13",
+   "value": 12.0,
+   "how": "####",
+   "correct": false,
+   "tokens": 148,
+   "finish": "stop"
+  },
+  {
+   "index": 13,
+   "target": "18",
+   "value": 18.0,
+   "how": "####",
+   "correct": true,
+   "tokens": 219,
+   "finish": "stop"
+  },
+  {
+   "index": 14,
+   "target": "60",
+   "value": 60.0,
+   "how": "####",
+   "correct": true,
+   "tokens": 118,
+   "finish": "stop"
+  },
+  {
+   "index": 15,
+   "target": "125",
+   "value": 125.0,
+   "how": "####",
+   "correct": true,
+   "tokens": 199,
+   "finish": "stop"
+  },
+  {
+   "index": 16,
+   "target": "230",
+   "value": 230.0,
+   "how": "####",
+   "correct": true,
+   "tokens": 94,
+   "finish": "stop"
+  },
+  {
+   "index": 17,
+   "target": "57500",
+   "value": 57500.0,
+   "how": "####",
+   "correct": true,
+   "tokens": 110,
+   "finish": "stop"
+  },
+  {
+   "index": 18,
+   "target": "7",
+   "value": 7.0,
+   "how": "####",
+   "correct": true,
+   "tokens": 79,
+   "finish": "stop"
+  },
+  {
+   "index": 19,
+   "target": "6",
+   "value": 6.0,
+   "how": "####",
+   "correct": true,
+   "tokens": 190,
+   "finish": "stop"
+  },
+  {
+   "index": 20,
+   "target": "15",
+   "value": 15.0,
+   "how": "####",
+   "correct": true,
+   "tokens": 200,
+   "finish": "stop"
+  },
+  {
+   "index": 21,
+   "target": "14",
+   "value": 14.0,
+   "how": "####",
+   "correct": true,
+   "tokens": 78,
+   "finish": "stop"
+  },
+  {
+   "index": 22,
+   "target": "7",
+   "value": 7.0,
+   "how": "####",
+   "correct": true,
+   "tokens": 91,
+   "finish": "stop"
+  },
+  {
+   "index": 23,
+   "target": "8",
+   "value": 8.0,
+   "how": "####",
+   "correct": true,
+   "tokens": 109,
+   "finish": "stop"
+  },
+  {
+   "index": 24,
+   "target": "26",
+   "value": 26.0,
+   "how": "####",
+   "correct": true,
+   "tokens": 173,
+   "finish": "stop"
+  },
+  {
+   "index": 25,
+   "target": "2",
+   "value": 2.0,
+   "how": "####",
+   "correct": true,
+   "tokens": 123,
+   "finish": "stop"
+  }
+ ]
+}
