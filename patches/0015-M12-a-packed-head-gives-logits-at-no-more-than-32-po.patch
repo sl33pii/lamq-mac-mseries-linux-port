@@ -1,0 +1,90 @@
+From 3dd3bf7321a87740ae72305a79e1e7f001693537 Mon Sep 17 00:00:00 2001
+From: sl33pii <45739759+sl33pii@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 23:20:28 -0300
+Subject: [PATCH 15/15] M12: a packed head gives logits at no more than 32
+ positions per ubatch
+
+Logits at many positions of one batch (179 on the 248,320-row head of Qwen3.5-4B) make GPU work of the packed
+head that runs long enough for the driver to give the device up as hung. llama_context::decode now splits a
+batch with more than LLAMA_LAMQ_HEAD_MAX_OUTPUTS (32) outputs into ubatches of at most that many tokens when the
+output head is packed, logs the split, and refuses a ubatch with more outputs. Batches with at most 32 outputs
+keep n_ubatch.
+---
+ src/llama-context.cpp | 31 ++++++++++++++++++++++++++++++-
+ src/llama-lamq.h      |  7 +++++++
+ 2 files changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index a6d727c..e2b9e38 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2309,6 +2309,24 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         return -1;
+     }
+ 
++    // a LAMQ packed head with logits at many positions: ubatches of at most LLAMA_LAMQ_HEAD_MAX_OUTPUTS tokens,
++    // so that none asks the backend for more outputs than that. Batches with fewer outputs (generation, a
++    // prompt with one output) keep n_ubatch.
++    uint32_t n_ubatch_dec = cparams.n_ubatch;
++    const bool lamq_head  = model.output != nullptr && model.lamq.find(model.output) != nullptr;
++    if (lamq_head && n_outputs_all > LLAMA_LAMQ_HEAD_MAX_OUTPUTS) {
++        if (!cparams.causal_attn || (output_all && balloc->has_spans())) {
++            LLAMA_LOG_ERROR("%s: a LAMQ packed head gives at most %u outputs per pass, and this batch (%u outputs) cannot be split\n",
++                    __func__, LLAMA_LAMQ_HEAD_MAX_OUTPUTS, n_outputs_all);
++            return -1;
++        }
++        if (n_ubatch_dec > LLAMA_LAMQ_HEAD_MAX_OUTPUTS) {
++            n_ubatch_dec = LLAMA_LAMQ_HEAD_MAX_OUTPUTS;
++            LLAMA_LOG_INFO("%s: LAMQ packed head: batch of %u tokens with %u outputs split into ubatches of at most %u tokens (n_ubatch = %u)\n",
++                    __func__, n_tokens_all, n_outputs_all, n_ubatch_dec, cparams.n_ubatch);
++        }
++    }
++
+     // TODO: this clear of the buffer can easily be forgotten - need something better
+     // sync first so any in-flight async copies into embd_seq complete before it is freed
+     if (!embd_seq.empty() || !embd_span.empty()) {
+@@ -2335,7 +2353,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     llama_memory_context_ptr mctx;
+ 
+     while (true) {
+-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
++        mctx = memory->init_batch(*balloc, n_ubatch_dec, embd_all);
+         if (!mctx) {
+             return -2;
+         }
+@@ -2440,6 +2458,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+                 }
+             }
+ 
++            if (lamq_head && (uint32_t) n_outputs_new > LLAMA_LAMQ_HEAD_MAX_OUTPUTS) {
++                // cannot happen after the split above; never hand such a ubatch to a device
++                LLAMA_LOG_ERROR("%s: ubatch with %d outputs on a LAMQ packed head (at most %u)\n",
++                        __func__, n_outputs_new, LLAMA_LAMQ_HEAD_MAX_OUTPUTS);
++                return -1;
++            }
++
++            if (n_ubatch_dec != cparams.n_ubatch) {
++                LLAMA_LOG_INFO("%s: LAMQ packed head: ubatch of %u tokens with %d outputs\n", __func__, ubatch.n_tokens, n_outputs_new);
++            }
++
+             // needs to happen before the graph is built
+             n_outputs = n_outputs_new;
+         }
+diff --git a/src/llama-lamq.h b/src/llama-lamq.h
+index d81265e..06e63c3 100644
+--- a/src/llama-lamq.h
++++ b/src/llama-lamq.h
+@@ -151,6 +151,13 @@ void llama_lamq_ple_hash(
+ // an nvfp4r matrix as floats: codes [n / 2, m] nibbles, block_scales [n / 16, m], out [n, m]
+ void llama_lamq_nvfp4r_decode(const uint8_t * codes, const uint8_t * block_scales, float outer, int64_t n, int64_t m, float * out);
+ 
++// The most positions of one ubatch that may ask for logits when the output head is packed. The head's large
++// buckets stay packed on a device, and the mat-vec kernel decodes every row again for each output: with many
++// outputs (179 on a head of 248,320 rows) the work of one graph runs long enough for a GPU driver to give the
++// device up as hung, which takes every other client of that GPU down with it. 32 outputs are tested.
++// llama_context::decode splits a batch that asks for more.
++constexpr uint32_t LLAMA_LAMQ_HEAD_MAX_OUTPUTS = 32;
++
+ struct llama_lamq {
+     std::unordered_map<const ggml_tensor *, llama_lamq_weight> weights; // handle -> packed weight
+ 

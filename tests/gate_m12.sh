@@ -15,13 +15,15 @@
 #     at most 1e-4, no packed op off the GPU. Added: the CPU results against W x in float64, W being the matrix
 #     the pack stands for (decode_rotated, then the rotation of LAMQ's pack_dense.forward): at most 1e-5.
 # (3) the whole model on Vulkan against the reference on 3 fixed prompts x 128 generated tokens: mean KL < 1e-2
-#     and top-1 at least 95% for each prompt, token by token (the decode path) and as batches of 32 (the prompt
-#     path). The reference is transformers' Qwen3_5TextModel in float32 with the matrices the pack stands for
+#     and top-1 at least 95% for each prompt, token by token (the decode path) and as one batch with logits at
+#     every position (the prompt path). The reference is transformers' Qwen3_5TextModel in float32 with the matrices the pack stands for
 #     (LAMQ has no CPU runtime for this model; its own reference, pack_dense.write_reference, is this one), fed
 #     the tokens the port generated. It takes about 5 minutes and is kept in out/m12/ref; the gate makes it
 #     again when the port generates other tokens, or with LAMQ_GATE_REF=run.
-#     The batches stay at 32 positions on purpose: logits at all of 179 positions in one batch make one GPU
-#     job of the head that runs into the driver's timeout (lost device; open item).
+#     Logits at all of 179 positions in one pass make GPU work of the packed head that runs into the driver's
+#     timeout (lost device, and the GPU stays off until a reboot), so llama_context::decode splits a batch
+#     with more than 32 outputs into ubatches of at most 32 tokens. The gate checks that every such batch was
+#     split, that no pass had more than 32 outputs, and that a batch with at most 32 outputs was left alone.
 # (4) llama-completion -ngl 99 answers "What is 17 times 23?" with 391 through the chat template; the graph has
 #     no CPU fallback; prompt and decode speed are printed.
 # (5) tests/stock_smoke.sh (with qwen35) and tools/qwen4-check are separate: run them after a full build.
@@ -123,8 +125,22 @@ for i in 0 1 2; do
     only="$(seq -s, $((np - 1)) $((n - 2)))"
     run "$BIN/llama-lamq-logits" -m "$INDEX" --tokens "$ids" -o "$OUT/dec$i.npy" -ngl 99 -t 4 -c 1024 --decode-from "$np" > "$OUT/logits_dec$i.log" 2>&1
     check $? "(3) prompt $i: logits on $DEV, the prompt as a batch and $((n - np)) tokens one by one"
-    run "$BIN/llama-lamq-logits" -m "$INDEX" --tokens "$ids" -o "$OUT/batch$i.npy" -ngl 99 -t 4 -c 1024 -ub 32 > "$OUT/logits_batch$i.log" 2>&1
-    check $? "(3) prompt $i: logits on $DEV in batches of 32"
+    run "$BIN/llama-lamq-logits" -m "$INDEX" --tokens "$ids" -o "$OUT/batch$i.npy" -ngl 99 -t 4 -c 1024 > "$OUT/logits_batch$i.log" 2>&1
+    check $? "(3) prompt $i: logits on $DEV, all $n positions as one batch"
+    # the split of the batches with more than 32 outputs: the whole sequence here, and the prompt of the run before
+    for how in dec batch; do
+        [ $how = dec ] && nb=$np || nb=$n
+        l="$OUT/logits_$how$i.log"
+        sp="$(grep -ac "LAMQ packed head: batch of $nb tokens with $nb outputs split into ubatches of at most 32 tokens" "$l")"
+        ub="$(sed -n 's/.*LAMQ packed head: ubatch of \([0-9]*\) tokens with \([0-9]*\) outputs$/\2/p' "$l" | tr '\n' '+' | sed 's/+$//')"
+        if [ "$nb" -gt 32 ]; then
+            [ "$sp" -eq 1 ] && [ "$((ub))" -eq "$nb" ] && [ "$(echo "$ub" | tr '+' '\n' | sort -n | tail -1)" -le 32 ]
+            check $? "(3) prompt $i, $how: the batch of $nb outputs was split, no pass above 32 outputs ($ub)"
+        else
+            [ "$sp" -eq 0 ] && [ -z "$ub" ] && ! grep -aq 'LAMQ packed head' "$l"
+            check $? "(3) prompt $i, $how: the batch of $nb outputs was not split"
+        fi
+    done
     for how in dec batch; do
         r="$(kl "$REF/ref$i.npy" "$OUT/$how$i.npy" --only "$only" 2>&1)"
         a="$(kl "$REF/ref$i.npy" "$OUT/$how$i.npy" 2>&1)"
@@ -133,7 +149,7 @@ for i in 0 1 2; do
         check $? "(3) prompt $i, $how: 128 generated positions: mean KL $k (below 1e-2), top-1 $t (at least 122 of 128), max KL $(field "$r" kl_max), max rel $(field "$r" max_rel); all $n positions: mean KL $(field "$a" kl_mean), top-1 $(field "$a" top1)"
     done
     r="$(kl "$OUT/dec$i.npy" "$OUT/batch$i.npy" 2>&1)"
-    echo "      prompt $i: batches of 32 against token by token: mean KL $(field "$r" kl_mean), top-1 $(field "$r" top1), max rel $(field "$r" max_rel)"
+    echo "      prompt $i: one batch against token by token: mean KL $(field "$r" kl_mean), top-1 $(field "$r" top1), max rel $(field "$r" max_rel)"
 done
 # The device is really used (a run that finds no Vulkan device falls back to the CPU without an error), and the only
 # node the scheduler leaves on the CPU is the rotation of the decoded input rows: they are host data, as the rows

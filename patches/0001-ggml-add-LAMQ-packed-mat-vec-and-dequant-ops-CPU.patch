@@ -1,7 +1,7 @@
 From d2342bb8c0eb2a313cab13dead537d4d1b0fd79e Mon Sep 17 00:00:00 2001
 From: sl33pii <45739759+sl33pii@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 00:16:39 -0300
-Subject: [PATCH 01/14] ggml: add LAMQ packed mat-vec and dequant ops (CPU)
+Subject: [PATCH 01/15] ggml: add LAMQ packed mat-vec and dequant ops (CPU)
 
 GGML_OP_LAMQ_MUL_MAT multiplies activations by a LookAtMyQuant packed matrix
 (row trellis rtr, hashed trellis ht, Lloyd-Max lm), optionally selecting

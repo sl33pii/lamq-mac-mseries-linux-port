@@ -1,7 +1,7 @@
 From be8b60ddcb28af128703af41cf314afd4374c556 Mon Sep 17 00:00:00 2001
 From: sl33pii <45739759+sl33pii@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 01:57:28 -0300
-Subject: [PATCH 06/14] M5 WIP: Qwen4 packs through the index GGUF (converter,
+Subject: [PATCH 06/15] M5 WIP: Qwen4 packs through the index GGUF (converter,
  loader checks, PLE reader, dense parts)
 
 Work in progress. Only llama-lamq-logits was rebuilt and it builds; no full build, no gate run yet.
