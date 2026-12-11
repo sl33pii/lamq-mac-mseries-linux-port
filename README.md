@@ -108,3 +108,7 @@ Then `tools/qwen35-server` serves it like `tools/qwen4-server` (same port, endpo
 | Memory | 4.8 to 5.0 GB resident, almost all of it GPU buffers in unified memory |
 | Flash | about 85 to 92 MiB read per generated token, reads only |
 | Temperature | 60 to 76 °C on the SoC during long generations |
+
+## License
+
+MIT, see [LICENSE](LICENSE). The patches in `patches/` change llama.cpp, which is MIT-licensed by its own authors. The model packs are not part of this repository and keep their own licenses.
