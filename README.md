@@ -111,4 +111,4 @@ Then `tools/qwen35-server` serves it like `tools/qwen4-server` (same port, endpo
 
 ## License
 
-MIT, see [LICENSE](LICENSE). The patches in `patches/` change llama.cpp, which is MIT-licensed by its own authors. The model packs are not part of this repository and keep their own licenses.
+MIT, see [LICENSE](LICENSE). The patches in `patches/` change llama.cpp, which is MIT-licensed by its own authors. The packed formats, their decoders and the reference tools follow [LookAtMyQuant](https://github.com/ShinMegamiBoson/lookatmyquant) (MIT, copyright (c) 2026 Shin Megami Boson): the CPU op, the Vulkan shaders and the converter implement its formats, and the tools in `tools/` that check against it (`lamq_ref.py`, `q35_ref.py` and others) import its code from a local checkout (`LAMQ_REPO`, default `~/src/lookatmyquant`) rather than copying it. The model packs are not part of this repository and keep their own licenses.
