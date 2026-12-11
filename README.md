@@ -68,6 +68,17 @@ No API key is checked; clients that insist on one can send any string. The model
 
 An OpenAI client: `OPENAI_BASE_URL=http://127.0.0.1:8080/v1 OPENAI_API_KEY=none`. An Anthropic client: `ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=none`. The context is 4,096 tokens by default, which is small for clients that send long system prompts or many tool definitions; `LAMQ_CTX=8192 LAMQ_CACHE_MIB=512 tools/qwen4-server` raises it; the KV cache grows with the context, and at the defaults the server has only about 200 MiB of room under its 5 GB limit, so pair a larger context with a smaller expert cache (or a larger `LAMQ_MEMORY_MAX`).
 
+### Qwen3.5-4B
+
+The smaller Qwen3.5-4B pack (1.2 GB, dense) runs too, about twice as fast as Qwen4 here (about 200 tok/s prompt, 10 tok/s answer) and weaker. Get it and make its index the same way:
+
+    R=shinmegamiboson/Qwen3.5-4B-LookAtMyQuant-1.2GB
+    curl -s https://huggingface.co/api/models/$R/tree/main > qwen35_tree.json
+    python tools/fetch_pack.py $R qwen35_tree.json models/qwen35-4b-1.2
+    (cd llama.cpp && python -m conversion.lamq ../models/qwen35-4b-1.2 --outfile ../models/qwen35-4b-1.2.index.gguf)
+
+Then `tools/qwen35-server` serves it like `tools/qwen4-server` (same port, endpoints and environment; model name `qwen35-4b`). It has no expert cache, so the GPU budget is not consulted.
+
 ### What the launchers do
 
 - Run llama.cpp with `-ngl 99 -t 4 -c 4096 -ub 512`, the pack's `stock` routers and direct I/O for the cold files, the settings measured in `RESULTS.md`.

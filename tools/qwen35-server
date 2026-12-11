@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Serve Qwen3.5-4B (LookAtMyQuant 2 pack, 1.2 GB) on the GPU with llama-server, on this machine only.
+#
+#   tools/qwen35-server [port] [llama-server arguments]      default port 8080
+#
+# Same endpoints as tools/qwen4-server (web chat, /v1/chat/completions, /v1/messages). The 4B is a dense
+# model: no expert cache, so the GPU budget is not consulted. About twice as fast as Qwen4-35B-A3B here,
+# and weaker. Environment as in tools/qwen4-common.sh (LAMQ_CTX, LAMQ_THREADS, LAMQ_REASONING,
+# LAMQ_MEMORY_MAX, LAMQ_CPU_QUOTA, LAMQ_DRY_RUN); LAMQ_INDEX defaults to the 4B pack.
+LAMQ_INDEX="${LAMQ_INDEX:-$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)/models/qwen35-4b-1.2.index.gguf}"
+. "$(dirname "$(readlink -f "$0")")/qwen4-common.sh"
+
+port="${LAMQ_PORT:-8080}"
+case "${1:-}" in ''|-*) ;; *[!0-9]*) die "the first argument is the port, or an argument for llama-server: $1" ;; *) port="$1"; shift ;; esac
+[ -f "$INDEX" ] || die "index GGUF not found: $INDEX (set LAMQ_INDEX)"
+[ -d "$PACK" ] || die "pack directory not found: $PACK (set LAMQ_PACK)"
+ulimit -c 0
+echo "$(basename "$0"): http://${LAMQ_HOST:-127.0.0.1}:$port/ (web chat, /v1/chat/completions, /v1/messages)" >&2
+# No prompt cache and no context checkpoints in host memory, as in tools/qwen4-server (hybrid model).
+lamq_run llama-server -m "$INDEX" -ngl 99 -t "${LAMQ_THREADS:-4}" -c "${LAMQ_CTX:-4096}" -ub 512 \
+    --host "${LAMQ_HOST:-127.0.0.1}" --port "$port" -np 1 --cache-ram 0 --ctx-checkpoints 0 \
+    --jinja --reasoning "${LAMQ_REASONING:-off}" -a "${LAMQ_ALIAS:-qwen35-4b}" "$@"
