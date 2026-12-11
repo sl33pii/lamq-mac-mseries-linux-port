@@ -16,7 +16,7 @@ work="${XDG_CACHE_HOME:-$HOME/.cache}/lamq-check"
 rm -rf "$work"; mkdir -p "$work"
 fail=0
 check() { if [ "$1" -eq 0 ]; then echo "PASS: $2"; else echo "FAIL: $2"; fail=1; fi; }
-scope() { systemd-run --user --scope -q -p "CPUQuota=${LAMQ_CPU_QUOTA:-400%}" -p "MemoryMax=${LAMQ_MEMORY_MAX:-5G}" -p MemorySwapMax=0 "$@"; }
+scope() { systemd-run --user --scope -q --slice=lamq.slice -p "CPUQuota=${LAMQ_CPU_QUOTA:-400%}" -p "MemoryMax=${LAMQ_MEMORY_MAX:-5G}" -p MemorySwapMax=0 "$@"; }
 
 echo "== (1) every packed weight, CPU against $(vulkaninfo --summary 2>/dev/null | sed -n 's/^[[:space:]]*deviceName *= *//p' | head -1) =="
 scope "$BIN/test-lamq-sweep" -m "$INDEX" -o "$work/cpu" --no-gpu --lamq-cache-mib 256 > "$work/cpu.log" 2>&1

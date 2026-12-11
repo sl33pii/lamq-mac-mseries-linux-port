@@ -40,7 +40,7 @@ TOKENS="$("$PY" -c 'print(",".join(str((37 * i + 11) % 227) for i in range(45)))
 TOP1=41
 MODE2=sweetspot
 export PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=4
-run() { systemd-run --user --scope -q -p CPUQuota=400% -p MemoryMax=5G -p MemorySwapMax=0 "$@"; }
+run() { systemd-run --user --scope -q --slice=lamq.slice -p CPUQuota=400% -p MemoryMax=5G -p MemorySwapMax=0 "$@"; }
 fail=0
 check() { if [ "$1" -eq 0 ]; then echo "PASS: $2"; else echo "FAIL: $2"; fail=1; fi; }
 lt() { awk -v v="${1:-nan}" -v l="$2" 'BEGIN { exit !(v == v + 0 && v + 0 < l + 0) }'; }

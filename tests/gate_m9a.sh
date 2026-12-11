@@ -38,7 +38,7 @@ mkdir -p "$OUT" "$LOGS"
 
 fail=0
 check() { if [ "$1" -eq 0 ]; then echo "PASS: $2"; else echo "FAIL: $2"; fail=1; fi; }
-run() { systemd-run --user --scope -q -p CPUQuota=400% -p MemoryMax=5G -p MemorySwapMax=0 "$@"; }
+run() { systemd-run --user --scope -q --slice=lamq.slice -p CPUQuota=400% -p MemoryMax=5G -p MemorySwapMax=0 "$@"; }
 free_gb() { df -BG --output=avail /home | tail -1 | tr -dc 0-9; }
 field() { echo "$1" | sed -n "s/.*$2 \([^ ]*\).*/\1/p"; }
 ge() { "$PY" -I -c "import sys; sys.exit(0 if float(sys.argv[1]) >= float(sys.argv[2]) else 1)" "${1:-nan}" "$2"; }

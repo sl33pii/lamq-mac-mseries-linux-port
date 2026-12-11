@@ -21,7 +21,7 @@ BIN="$PORT/llama.cpp/build/bin/llama-lamq-logits"
 OUT="$PORT/out/m4_gate"
 TOKENS="5,19,42,128,301,7,255,12,400,88,3,77"
 export PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=4
-run() { systemd-run --user --scope -q -p CPUQuota=400% -p MemoryMax=5G -p MemorySwapMax=0 "$@"; }
+run() { systemd-run --user --scope -q --slice=lamq.slice -p CPUQuota=400% -p MemoryMax=5G -p MemorySwapMax=0 "$@"; }
 fail=0
 check() { if [ "$1" -eq 0 ]; then echo "PASS: $2"; else echo "FAIL: $2"; fail=1; fi; }
 # lt <value> <limit>

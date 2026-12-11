@@ -1,0 +1,27 @@
+#!/bin/sh
+# Run a command under the port's resource limits:
+#   tools/capped [--mem 4G] [--cpu 400%] [--] command [args...]
+#
+# The command runs in a systemd user scope inside lamq.slice (when that slice is
+# installed; see SETUP.md), so all the port's jobs together stay under the
+# slice's limits, and this one also stays under its own memory cap (default 4G,
+# or LAMQ_JOB_MEM), without swap.  A job over its cap is killed on its own, and
+# the rest of the system is untouched.  Core dumps are off.
+#
+# Use it for anything that loads a model or a pack, or runs NumPy or torch over
+# weights.
+set -eu
+mem="${LAMQ_JOB_MEM:-4G}" cpu="${LAMQ_JOB_CPU:-400%}"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --mem) mem="$2"; shift 2 ;;
+        --cpu) cpu="$2"; shift 2 ;;
+        --) shift; break ;;
+        *) break ;;
+    esac
+done
+[ $# -gt 0 ] || { echo "usage: tools/capped [--mem 4G] [--cpu 400%] [--] command [args...]" >&2; exit 2; }
+slice=
+systemctl --user cat lamq.slice >/dev/null 2>&1 && slice=--slice=lamq.slice
+ulimit -c 0
+exec systemd-run --user --scope -q $slice -p "MemoryMax=$mem" -p MemorySwapMax=0 -p "CPUQuota=$cpu" -- "$@"

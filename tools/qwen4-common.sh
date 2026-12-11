@@ -84,6 +84,6 @@ lamq_run() {
     b="$1"; shift
     [ -x "$BIN/$b" ] || die "$b not found in $BIN (build llama.cpp first, or set LAMQ_BIN)"
     if [ "${LAMQ_DRY_RUN:-0}" = 1 ]; then echo "$BIN/$b $*"; return 0; fi
-    systemd-run --user --scope -q -p "CPUQuota=${LAMQ_CPU_QUOTA:-400%}" -p "MemoryMax=${LAMQ_MEMORY_MAX:-5G}" -p MemorySwapMax=0 \
+    systemd-run --user --scope -q --slice=lamq.slice -p "CPUQuota=${LAMQ_CPU_QUOTA:-400%}" -p "MemoryMax=${LAMQ_MEMORY_MAX:-5G}" -p MemorySwapMax=0 \
         "$BIN/$b" "$@"
 }

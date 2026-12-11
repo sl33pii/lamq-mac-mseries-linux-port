@@ -7,7 +7,7 @@ BIN="${LAMQ_BIN:-$PORT/llama.cpp/build/bin}"
 INDEX="${LAMQ_INDEX:-$PORT/models/qwen4-3.5-10.6.index.gguf}"
 prompt="$1"; n="$2"; log="$3"; shift 3
 ulimit -c 0
-systemd-run --user --scope -q -p CPUQuota=400% -p MemoryMax=5G -p MemorySwapMax=0 \
+systemd-run --user --scope -q --slice=lamq.slice -p CPUQuota=400% -p MemoryMax=5G -p MemorySwapMax=0 \
     "$BIN/llama-completion" -m "$INDEX" -ngl 99 -t 4 -c 4096 -n "$n" --temp 0 -no-cnv -f "$prompt" "$@" > "$log.out" 2> "$log" < /dev/null &
 pid=$!
 : > "$log.temp"; : > "$log.mem"

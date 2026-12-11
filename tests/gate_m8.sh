@@ -38,8 +38,8 @@ REF="$PORT/out/m8"
 INDEX="$PORT/models/qwen4-3.5-10.6.index.gguf"
 FILTER="ffn_moe_topk,ffn_moe_probs-"
 export PYTHONDONTWRITEBYTECODE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
-run()   { systemd-run --user --scope -q -p CPUQuota=400% -p MemoryMax=5G -p MemorySwapMax=0 "$@"; }
-run2c() { systemd-run --user --scope -q -p CPUQuota=200% -p MemoryMax=5G -p MemorySwapMax=0 "$@"; }
+run()   { systemd-run --user --scope -q --slice=lamq.slice -p CPUQuota=400% -p MemoryMax=5G -p MemorySwapMax=0 "$@"; }
+run2c() { systemd-run --user --scope -q --slice=lamq.slice -p CPUQuota=200% -p MemoryMax=5G -p MemorySwapMax=0 "$@"; }
 fail=0
 check() { if [ "$1" -eq 0 ]; then echo "PASS: $2"; else echo "FAIL: $2"; fail=1; fi; }
 free_gb() { df -BG --output=avail /home | tail -1 | tr -dc 0-9; }
@@ -161,7 +161,7 @@ echo "  (2) free-running, not gated: $(kl "$OUT/cpu8.npy" "$OUT/vk_free8.npy"); 
 echo "== (3), (4) greedy generation, memory =="
 "$PY" -I -c "import json,sys; open(sys.argv[2], 'w').write(json.load(open(sys.argv[1]))['q391_text'])" "$REF/qwen4_ref_tokens.json" "$OUT/q391.txt"
 # systemd-run itself, not the run function: a scope execs the command, so $! is the process that is measured
-systemd-run --user --scope -q -p CPUQuota=400% -p MemoryMax=5G -p MemorySwapMax=0 \
+systemd-run --user --scope -q --slice=lamq.slice -p CPUQuota=400% -p MemoryMax=5G -p MemorySwapMax=0 \
     "$BIN/llama-completion" -m "$INDEX" -ngl 99 -t 4 -c 1024 -n 192 --temp 0 -no-cnv -v -f "$OUT/q391.txt" > "$OUT/gen.out" 2> "$OUT/gen.log" < /dev/null &
 pid=$!
 anon=0; hwm=0; parts=""

@@ -41,9 +41,9 @@ PACK="$PORT/models/qwen4-3.5-10.6"
 INDEX="$PORT/models/qwen4-3.5-10.6.index.gguf"
 PROMPT="The capital of France is"
 export PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=4 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
-run()  { systemd-run --user --scope -q -p CPUQuota=400% -p MemoryMax=5G -p MemorySwapMax=0 "$@"; }
-run3() { systemd-run --user --scope -q -p CPUQuota=400% -p MemoryMax=3G -p MemorySwapMax=0 "$@"; }
-run2c() { systemd-run --user --scope -q -p CPUQuota=200% -p MemoryMax=5G -p MemorySwapMax=0 "$@"; }
+run()  { systemd-run --user --scope -q --slice=lamq.slice -p CPUQuota=400% -p MemoryMax=5G -p MemorySwapMax=0 "$@"; }
+run3() { systemd-run --user --scope -q --slice=lamq.slice -p CPUQuota=400% -p MemoryMax=3G -p MemorySwapMax=0 "$@"; }
+run2c() { systemd-run --user --scope -q --slice=lamq.slice -p CPUQuota=200% -p MemoryMax=5G -p MemorySwapMax=0 "$@"; }
 fail=0
 check() { if [ "$1" -eq 0 ]; then echo "PASS: $2"; else echo "FAIL: $2"; fail=1; fi; }
 free_gb() { df -BG --output=avail /home | tail -1 | tr -dc 0-9; }

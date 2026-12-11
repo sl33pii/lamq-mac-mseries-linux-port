@@ -39,7 +39,15 @@ On a fresh Fedora-based Linux install on an M-series Mac, or another distributio
 
 `vulkan-tools` gives `vulkaninfo`, which the launchers use to size the expert cache. `lm_sensors` gives `sensors`, which `tools/build.sh` and `tools/qwen4-bench` use to watch the temperature; both work without it, without the watching.
 
-### 2. This repository, and llama.cpp with the patches
+### 2. A memory limit for everything the port runs
+
+    mkdir -p ~/.config/systemd/user
+    printf '[Slice]\nMemoryMax=6G\nMemorySwapMax=0\nCPUQuota=400%%\n' > ~/.config/systemd/user/lamq.slice
+    systemctl --user daemon-reload
+
+The launchers, the build and the tests run in this slice, and `tools/capped -- command` runs anything else there. All of them together then stay under 6 GB of memory and 4 cores, without swap. A job that grows past its limit is killed on its own, and the rest of the system is untouched. On a 24 GB or larger Mac, `MemoryMax=8G` leaves room for `LAMQ_MEMORY_MAX=7G` (see below).
+
+### 3. This repository, and llama.cpp with the patches
 
     gh repo clone sl33pii/lamq-mac-mseries-linux-port && cd lamq-mac-mseries-linux-port
     git clone https://github.com/ggml-org/llama.cpp llama.cpp
@@ -52,14 +60,14 @@ On a fresh Fedora-based Linux install on an M-series Mac, or another distributio
 
 `tools/build.sh 2` builds with two jobs under a CPU cap, and slows to one core above 88 °C. A full build at more jobs took the reference machine past 100 °C. On a Mac with a fan and more cores, `cmake --build llama.cpp/build -j 4` is fine; on a fanless MacBook Air, keep to `tools/build.sh 2`.
 
-### 3. Python for the download and the index
+### 4. Python for the download and the index
 
     python3 -m venv .venv
     .venv/bin/pip install huggingface_hub numpy
     .venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu
     .venv/bin/pip install -e llama.cpp/gguf-py
 
-### 4. The pack, checked, and its index
+### 5. The pack, checked, and its index
 
     R=shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB
     curl -s https://huggingface.co/api/models/$R/tree/main > qwen4_tree.json
@@ -70,7 +78,7 @@ This is an 18.6 GB download. `fetch_pack.py` takes only data files (safetensors,
 
 The index (71 MB) holds the model's metadata, its vocabulary, and a table of where each packed weight lives in the pack files. llama.cpp reads the pack files in place through it.
 
-### 5. Check, measure, use
+### 6. Check, measure, use
 
     tools/qwen4-check     # about 1 to 5 minutes; must end with "QWEN4 CHECK: PASS"
     tools/qwen4-bench     # about 2 to 3 minutes; writes bench/<your Mac>-<date>.md

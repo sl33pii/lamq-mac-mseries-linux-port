@@ -31,5 +31,5 @@ trap 'kill $mon 2>/dev/null' EXIT
 
 targets=()
 for t in "$@"; do targets+=(--target "$t"); done
-systemd-run --user --scope -q --unit "$UNIT" -p CPUQuota="$QUOTA%" -p MemoryMax=5G -p MemorySwapMax=0 \
+systemd-run --user --scope -q --slice=lamq.slice --unit "$UNIT" -p CPUQuota="$QUOTA%" -p MemoryMax=5G -p MemorySwapMax=0 \
     cmake --build "$PORT/llama.cpp/build" -j "$JOBS" "${targets[@]}"
