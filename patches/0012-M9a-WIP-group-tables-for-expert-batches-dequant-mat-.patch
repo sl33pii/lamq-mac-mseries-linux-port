@@ -1,7 +1,7 @@
 From 9fc0cf982d4ced9c2592146a37b086c22482511a Mon Sep 17 00:00:00 2001
 From: sl33pii <45739759+sl33pii@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 04:39:17 -0300
-Subject: [PATCH 12/15] M9a WIP: group tables for expert batches, dequant +
+Subject: [PATCH 12/16] M9a WIP: group tables for expert batches, dequant +
  mat-mat for dense batches on Vulkan
 
 ---

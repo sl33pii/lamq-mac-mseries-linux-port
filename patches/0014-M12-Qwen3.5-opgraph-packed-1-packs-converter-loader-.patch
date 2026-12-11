@@ -1,7 +1,7 @@
 From 5307d3ef114ba5a272ff4ebc87085c50627b649b Mon Sep 17 00:00:00 2001
 From: sl33pii <45739759+sl33pii@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 22:42:55 -0300
-Subject: [PATCH 14/15] M12: Qwen3.5 opgraph-packed-1 packs (converter,
+Subject: [PATCH 14/16] M12: Qwen3.5 opgraph-packed-1 packs (converter,
  loader), Paley rotations on Vulkan, node budget for packed parts, packed head
  batches in column pieces
 

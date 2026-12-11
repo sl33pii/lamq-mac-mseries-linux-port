@@ -1,7 +1,7 @@
 From 4c6ba10974a827bba7a8228d06573054da1b0d3c Mon Sep 17 00:00:00 2001
 From: sl33pii <45739759+sl33pii@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 02:44:53 -0300
-Subject: [PATCH 08/15] lamq: expert store for split packs (cache slots, pread
+Subject: [PATCH 08/16] lamq: expert store for split packs (cache slots, pread
  of cold experts, router modes)
 
 Qwen4 split packs (qwen4-packed-1-split) through the index GGUF: the converter lists the cold experts of each

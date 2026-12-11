@@ -1,0 +1,40 @@
+From 744a34720a9f8ab68c8fbb6c91136a4627177070 Mon Sep 17 00:00:00 2001
+From: sl33pii <45739759+sl33pii@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 23:41:36 -0300
+Subject: [PATCH 16/16] M12: no split when the head is not in the graph (pooled
+ embeddings); refuse training on a packed head
+
+---
+ src/llama-context.cpp | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index e2b9e38..6807220 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2312,8 +2312,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     // a LAMQ packed head with logits at many positions: ubatches of at most LLAMA_LAMQ_HEAD_MAX_OUTPUTS tokens,
+     // so that none asks the backend for more outputs than that. Batches with fewer outputs (generation, a
+     // prompt with one output) keep n_ubatch.
+-    uint32_t n_ubatch_dec = cparams.n_ubatch;
+-    const bool lamq_head  = model.output != nullptr && model.lamq.find(model.output) != nullptr;
++    // A pooled embeddings context has no head in its graph (llm_graph_context::build_logits), and its ubatches
++    // must not be cut: each one writes the pooled vector of its sequences.
++    uint32_t n_ubatch_dec    = cparams.n_ubatch;
++    const bool head_in_graph = !(cparams.embeddings && cparams.pooling_type != LLAMA_POOLING_TYPE_NONE);
++    const bool lamq_head     = head_in_graph && model.output != nullptr && model.lamq.find(model.output) != nullptr;
+     if (lamq_head && n_outputs_all > LLAMA_LAMQ_HEAD_MAX_OUTPUTS) {
+         if (!cparams.causal_attn || (output_all && balloc->has_spans())) {
+             LLAMA_LOG_ERROR("%s: a LAMQ packed head gives at most %u outputs per pass, and this batch (%u outputs) cannot be split\n",
+@@ -4325,6 +4328,11 @@ static void llama_set_param(struct ggml_tensor * tensor, llama_opt_param_filter
+ 
+ void llama_context::opt_init(struct llama_model * model, struct llama_opt_params lopt_params) {
+     GGML_ASSERT(!opt_ctx);
++    if (model->output != nullptr && model->lamq.find(model->output) != nullptr) {
++        // the training graph has every token of a ubatch as an output of the head, past LLAMA_LAMQ_HEAD_MAX_OUTPUTS
++        LLAMA_LOG_ERROR("%s: training is not supported on a model with a LAMQ packed output head\n", __func__);
++        throw std::runtime_error("training is not supported on a model with a LAMQ packed output head");
++    }
+     model->hparams.n_ctx_train = lopt_params.n_ctx_train > 0 ? lopt_params.n_ctx_train : n_ctx();
+     const uint32_t n_batch     = std::min(this->n_batch(),  model->hparams.n_ctx_train);
+     const uint32_t n_ubatch    = std::min(this->n_ubatch(), n_batch);

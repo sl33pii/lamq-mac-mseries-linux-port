@@ -24,6 +24,8 @@
 #     timeout (lost device, and the GPU stays off until a reboot), so llama_context::decode splits a batch
 #     with more than 32 outputs into ubatches of at most 32 tokens. The gate checks that every such batch was
 #     split, that no pass had more than 32 outputs, and that a batch with at most 32 outputs was left alone.
+#     Pooled embeddings (tests/m12_pooled.sh, CPU only): a pooled embeddings context has no head in its graph and
+#     is not split; the mean-pooled embedding of more than 32 tokens is the mean of the --pooling none rows.
 # (4) llama-completion -ngl 99 answers "What is 17 times 23?" with 391 through the chat template; the graph has
 #     no CPU fallback; prompt and decode speed are printed.
 # (5) tests/stock_smoke.sh (with qwen35) and tools/qwen4-check are separate: run them after a full build.
@@ -164,6 +166,7 @@ s="$(grep -ah 'sched_reserve: graph' "$OUT/sched.log" | tail -1 | sed -n 's/.*sp
 check $? "(3) no CPU fallback: of $(grep -ac '^node #' "$OUT/sched.log") scheduled nodes, $(echo "$cpu" | grep -ac .) are on the CPU, all of them the rotation of the input rows ($other others); graph splits $s"
 rm -f "$OUT/sched.npy" "$OUT/sched.log"
 [ "${LAMQ_GATE_KEEP:-0}" = 1 ] || rm -f "$OUT"/dec?.npy "$OUT"/batch?.npy
+bash "$PORT/tests/m12_pooled.sh" "$INDEX" "$OUT/pooled" || fail=1
 
 echo "== (4) chat on $DEV =="
 # llama-completion renders the template with thinking on: the pack's template gets the switch set in a first line
