@@ -1,0 +1,645 @@
+From 7d8c498e1774e11714ad8d02bd52ba5b519df926 Mon Sep 17 00:00:00 2001
+From: sl33pii <45739759+sl33pii@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 22:42:55 -0300
+Subject: [PATCH 14/14] M12 WIP: Qwen3.5 opgraph-packed-1 packs (converter,
+ loader), Paley rotations on Vulkan, node budget for packed parts, packed head
+ batches in column pieces
+
+---
+ conversion/lamq.py                            | 231 +++++++++++++++++-
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |  14 ++
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |   3 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          |  57 ++++-
+ .../vulkan-shaders/lamq_rot_paley.comp        | 143 +++++++++++
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   3 +
+ src/llama-context.cpp                         |   6 +
+ src/llama-lamq.cpp                            |  23 +-
+ 8 files changed, 470 insertions(+), 10 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/lamq_rot_paley.comp
+
+diff --git a/conversion/lamq.py b/conversion/lamq.py
+index e7569d7..627bfd6 100644
+--- a/conversion/lamq.py
++++ b/conversion/lamq.py
+@@ -6,8 +6,8 @@ src/llama-lamq.h. The packed weights are not copied. By default the GGUF is writ
+ 
+     python -m conversion.lamq <pack dir> [--outfile index.gguf] [--outtype f32|f16|auto]
+ 
+-Supported: Inkling-2 packs ("inkling2-packed-v1"), whole packs without NVFP4 experts, and whole and split Qwen4 packs
+-("qwen4-packed-1", "qwen4-packed-1-split").
++Supported: Inkling-2 packs ("inkling2-packed-v1"), whole packs without NVFP4 experts, whole and split Qwen4 packs
++("qwen4-packed-1", "qwen4-packed-1-split"), and Qwen3.5 packs of the LookAtMyQuant 2 layout ("opgraph-packed-1").
+ """
+ from __future__ import annotations
+ 
+@@ -30,6 +30,7 @@ if TYPE_CHECKING:
+ 
+ from .base import gguf, logger
+ from .inkling2 import Inkling2LoopModel
++from .qwen import Qwen3_5TextModel
+ from .qwen4exp import Qwen4ExpTextModel
+ 
+ # format -> (kind, bits per weight, weights per table row, log2 of the table rows), as ggml_lamq_format
+@@ -931,6 +932,230 @@ class LamqQwen4Model(Qwen4ExpTextModel):
+ 
+ 
+ 
++def opgraph_members(pack_dir: Path, artifact: dict) -> dict[str, tuple[int, str, tuple[int, ...]]]:
++    """name -> (byte offset in the blob, dtype string, shape) of an "opgraph-packed-1" artifact.json"""
++    size = (pack_dir / artifact["blob"]).stat().st_size
++    if size != int(artifact["blob_bytes"]):
++        raise ValueError(f"LAMQ: {artifact['blob']} has {size} bytes, artifact.json says {artifact['blob_bytes']}")
++    widths = {"<f4": 4, "<f2": 2, "bf16": 2, "|i1": 1, "|u1": 1, "<i4": 4, "<u4": 4}
++    members = {}
++    for name, entry in artifact["tensors"].items():
++        dtype = SAFETENSORS_DTYPES.get(entry["dtype"])
++        shape = tuple(int(d) for d in entry["shape"])
++        offset, nbytes = int(entry["offset"]), int(entry["nbytes"])
++        if dtype not in widths or min(shape, default=1) < 0 or offset < 0 or offset + nbytes > size or \
++                int(np.prod(shape, dtype=np.int64)) * widths[dtype] != nbytes:
++            raise ValueError(f"LAMQ: artifact.json: {name} has dtype {entry['dtype']}, a wrong size or lies outside the blob")
++        members[name] = (offset, dtype, shape)
++    return members
++
++
++class LamqQwen35Model(Qwen3_5TextModel):
++    """Qwen3.5 from a LAMQ pack directory of the "opgraph-packed-1" layout: artifact.json and one blob. Every
++    linear is row groups of scalar trellis codes behind one input rotation; the embedding, which is also the head,
++    is buckets of trellis or Lloyd-Max rows. With `dense`, a dict of ordinary tensors under the names of the
++    original checkpoint, those tensors are written in place of the lamq.* keys (the "dense twin" of a pack)."""
++    model_arch = gguf.MODEL_ARCH.QWEN35
++    no_mtp = True  # a pack has no MTP head
++
++    def __init__(self, dir_model: Path, ftype: gguf.LlamaFileType, fname_out: Path, *, dense: dict[str, Tensor] | None = None, **kwargs):
++        self._dense = dense
++        self.lamq: LamqIndex | None = None
++        self._artifact = json.loads((dir_model / "artifact.json").read_text())
++        if self._artifact.get("format") != "opgraph-packed-1":
++            raise NotImplementedError(f"LAMQ: unsupported pack format {self._artifact.get('format')!r}")
++        self._members = opgraph_members(dir_model, self._artifact)
++        super().__init__(dir_model, ftype, fname_out, hparams=qwen4_load_hparams(dir_model), **kwargs)
++        if dense is None:
++            self.lamq = self._build_index()
++
++    def _dense_tensor(self, name: str) -> Tensor:
++        offset, dtype, shape = self._members[name]
++        count = int(np.prod(shape, dtype=np.int64))
++        with open(self.dir_model / self._artifact["blob"], "rb") as fp:
++            fp.seek(offset)
++            if dtype == "bf16":
++                return torch.from_numpy(np.fromfile(fp, dtype="<i2", count=count).reshape(shape)).view(torch.bfloat16).float()
++            if dtype not in ("<f4", "<f2"):
++                raise ValueError(f"LAMQ: {name}: a plain tensor of dtype {dtype}")
++            return torch.from_numpy(np.fromfile(fp, dtype=np.dtype(dtype), count=count).reshape(shape))
++
++    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
++        # as _QwenMtpMixin.index_tensors
++        type(self)._original_block_count = self.hparams.get("text_config", self.hparams)["num_hidden_layers"]
++        type(self).opt_num_mtp_layers = 0
++
++        source: dict[str, Callable[[], Tensor]] = {}
++        for name in self._artifact["dense"]:
++            source[name] = lambda name=name: self._dense_tensor(name)
++        for name, t in (self._dense or {}).items():
++            if name in source:
++                raise ValueError(f"dense tensor {name} is also a plain tensor of the pack")
++            source[name] = lambda t=t: t
++        tensors: dict[str, Callable[[], Tensor]] = {}
++        for item in source.items():
++            item = self.filter_tensors(item)
++            if item is not None:
++                tensors[item[0]] = item[1]
++        return tensors
++
++    def set_gguf_parameters(self):
++        super().set_gguf_parameters()
++        if self.lamq is not None:
++            out_dir = self.fname_out.parent if not self.fname_out.is_dir() else self.fname_out
++            self.lamq.add_to_gguf(self.gguf_writer, os.path.relpath(self.dir_model.resolve(), out_dir.resolve()))
++
++    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
++        for new_name, data in super().modify_tensors(data_torch, name, bid):
++            if self.lamq is not None and new_name in self.lamq.names():
++                raise ValueError(f"LAMQ: {new_name} is both a plain tensor and a packed weight")
++            yield new_name, data
++
++    def _merge_shared_input(self, new_name: str, data: Tensor, bid: int | None) -> Iterable[tuple[str, Tensor]]:
++        if self.lamq is not None and bid is not None and (
++                self.match_model_tensor_name(new_name, gguf.MODEL_TENSOR.ATTN_QKV, bid) or
++                self.match_model_tensor_name(new_name, gguf.MODEL_TENSOR.ATTN_GATE, bid)):
++            raise ValueError(f"LAMQ: {new_name} is expected to be packed")
++        yield from super()._merge_shared_input(new_name, data, bid)
++
++    # the GGUF name of a tensor of the original checkpoint
++    def _gguf_name(self, name: str) -> str:
++        item = self.filter_tensors((name, lambda: None))
++        if item is None:
++            raise ValueError(f"LAMQ: {name} is filtered out")
++        return self.map_tensor_name(item[0])
++
++    def _v_perm(self, head_dim: int) -> np.ndarray:
++        """row i of a weight whose value heads llama.cpp stores tiled is row perm[i] of the checkpoint's (grouped)"""
++        hp = self.hparams.get("text_config", self.hparams)
++        nk, nv = hp["linear_num_key_heads"], hp["linear_num_value_heads"]
++        return np.arange(nv * head_dim).reshape(nk, nv // nk, head_dim).transpose(1, 0, 2).reshape(-1)
++
++    def _read(self, idx: LamqIndex, member: str) -> np.ndarray:
++        return idx.read(self._artifact["blob"], member)
++
++    def _group_parts(self, idx: LamqIndex, name: str, meta: dict) -> tuple[list[dict], int, np.ndarray]:
++        """A "grouped" matrix: its parts (one per row group, without signs), its input signs, and the row of the
++        matrix that each row of the parts is."""
++        blob = self._artifact["blob"]
++        m, n = (int(d) for d in meta["shape"])
++        if meta.get("kind") != "grouped" or set(meta) - {"kind", "shape", "signs", "groups"}:
++            raise NotImplementedError(f"LAMQ: {name}: unsupported matrix metadata {sorted(meta)}")
++        if n % 32:
++            raise NotImplementedError(f"LAMQ: {name}: {n} columns are not whole 32-bit words")
++        parts, rows = [], []
++        for g in meta["groups"]:
++            key, kind, k, mg = g["key"], g["kind"], int(g["bits"]), int(g["rows"])
++            if set(g) - {"key", "kind", "bits", "rows", "columns", "padded_columns", "state_bits", "start_state"} or \
++                    int(g["columns"]) != n or int(g["padded_columns"]) != n:
++                raise NotImplementedError(f"LAMQ: {key}: unsupported group metadata")
++            if kind == "trellis":
++                if int(g["state_bits"]) != 12 or int(g["start_state"]) != 0 or not 1 <= k <= 4:
++                    raise NotImplementedError(f"LAMQ: {key}: a trellis of {k} bits, {g['state_bits']} state bits")
++                fmt = f"rtr{k}"
++            elif kind == "scalar":
++                if k not in (4, 5, 6, 8):
++                    raise NotImplementedError(f"LAMQ: {key}: scalar codes of {k} bits")
++                fmt = f"lm{k}"
++            else:
++                raise NotImplementedError(f"LAMQ: {key}: unsupported group kind {kind!r}")
++            words = n * k // 32
++            if idx.shape(blob, key + ".codes") != (mg, words) or self._members[key + ".codes"][1] != "<u4":
++                raise ValueError(f"LAMQ: {key}: codes are not {mg} rows of {words} words")
++            log2_K = FORMATS[fmt][3]
++            if fmt in ("lm4", "lm6", "lm8"):
++                # the loader takes these as bytes: the same little-endian stream (lm6: four indices in three bytes)
++                if key + ".codes#bytes" not in idx.members(blob):
++                    idx.members(blob)[key + ".codes#bytes"] = (self._members[key + ".codes"][0], "|u1", (mg, words * 4))
++                codes = idx.tensor(blob, key + ".codes#bytes", (words * 4, mg))
++            else:
++                codes = idx.tensor(blob, key + ".codes", (words, mg))
++            parts.append({
++                "fmt": fmt,
++                "codes": codes,
++                "scales": idx.tensor(blob, key + ".scales", (mg,)),
++                "table": idx.tensor(blob, key + ".table", (1, 1 << log2_K)),
++            })
++            rows.append(self._read(idx, key + ".rows").astype(np.int64))
++        rows = np.concatenate(rows)
++        if rows.shape != (m,) or not np.array_equal(np.sort(rows), np.arange(m)):
++            raise ValueError(f"LAMQ: {name}: the row groups do not cover the {m} rows once each")
++        return parts, idx.tensor(blob, meta["signs"], (n,)), rows
++
++    def _build_index(self) -> LamqIndex:
++        art = self._artifact
++        hp = self.hparams.get("text_config", self.hparams)
++        idx = LamqIndex(self.dir_model, art["format"])
++        idx.npz[art["blob"]] = dict(self._members)
++        blob = art["blob"]
++        hidden, n_vocab = hp["hidden_size"], hp["vocab_size"]
++        nk, nv = hp["linear_num_key_heads"], hp["linear_num_value_heads"]
++        hk, hv = hp["linear_key_head_dim"], hp["linear_value_head_dim"]
++        if art.get("aliases") != {"lm_head.weight": "model.embed_tokens.weight"}:
++            raise NotImplementedError(f"LAMQ: unexpected aliases {art.get('aliases')}")
++
++        want = {"model.embed_tokens.weight"}
++        for i, kind in enumerate(hp["layer_types"]):
++            subs = ["mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"]
++            subs += ["linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.out_proj"] if kind == "linear_attention" \
++                else [f"self_attn.{w}_proj" for w in "qkvo"]
++            want |= {f"model.layers.{i}.{sub}.weight" for sub in subs}
++        if set(art["matrices"]) != want:
++            raise NotImplementedError(f"LAMQ: unexpected packed matrices {sorted(set(art['matrices']) ^ want)[:8]}")
++
++        # the embedding, which is the head too: one part per bucket, each with its own input signs
++        emb = art["matrices"]["model.embed_tokens.weight"]
++        if emb.get("kind") != "table" or [int(d) for d in emb["shape"]] != [n_vocab, hidden]:
++            raise ValueError(f"LAMQ: the embedding is {emb.get('kind')} {emb.get('shape')}, expected a table {[n_vocab, hidden]}")
++        parts, row_of_token, start = [], np.full(n_vocab, -1, dtype=np.int64), 0
++        for kb, bucket in enumerate(emb["buckets"]):
++            if "matrix" not in bucket or set(bucket) - {"rows", "matrix"}:
++                raise NotImplementedError(f"LAMQ: embedding bucket {kb}: unsupported kind {sorted(bucket)}")
++            bparts, signs, local = self._group_parts(idx, f"embedding bucket {kb}", bucket["matrix"])
++            if int(bucket["matrix"]["shape"][1]) != hidden or not np.array_equal(local, np.arange(len(local))):
++                raise NotImplementedError(f"LAMQ: embedding bucket {kb}: rows out of order or of another width")
++            tokens = self._read(idx, bucket["rows"]).astype(np.int64)
++            if tokens.shape != local.shape or tokens.min() < 0 or tokens.max() >= n_vocab or np.any(row_of_token[tokens] >= 0):
++                raise ValueError(f"LAMQ: embedding bucket {kb}: its rows are not a set of {len(local)} new tokens")
++            row_of_token[tokens] = start + np.arange(len(tokens))
++            start += len(tokens)
++            for part in bparts:
++                part["signs_in"] = signs
++            parts += bparts
++        if start != n_vocab or row_of_token.min() < 0:
++            raise ValueError(f"LAMQ: the embedding buckets hold {start} rows for {n_vocab} tokens")
++        perm = idx.inline_tensor("embed.row_of_token", row_of_token, (n_vocab,))
++        idx.weight(self._gguf_name("model.embed_tokens.weight"), WEIGHT_EMBD, parts, row_perm=perm)
++        idx.weight(self.format_tensor_name(gguf.MODEL_TENSOR.OUTPUT), WEIGHT_DENSE, [dict(p) for p in parts], row_perm=perm)
++
++        for name, meta in art["matrices"].items():
++            if name == "model.embed_tokens.weight":
++                continue
++            parts, signs, rows = self._group_parts(idx, name, meta)
++            m, n = (int(d) for d in meta["shape"])
++            # row i of the matrix is row inv[i] of the parts
++            inv = np.empty(m, dtype=np.int64)
++            inv[rows] = np.arange(m)
++            refs = {"signs_in": signs}
++            if ".linear_attn." in name and nk != nv:
++                # llama.cpp keeps the value heads tiled over the key heads, the checkpoint grouped by key head
++                if name.endswith("in_proj_qkv.weight"):
++                    inv = inv[np.concatenate([np.arange(2 * nk * hk), 2 * nk * hk + self._v_perm(hv)])]
++                elif name.endswith("in_proj_z.weight"):
++                    inv = inv[self._v_perm(hv)]
++                else:
++                    # the input: column perm[j] of the checkpoint's weight reads activation j
++                    cols = np.empty(nv * hv, dtype=np.int64)
++                    cols[self._v_perm(hv)] = np.arange(nv * hv)
++                    refs["col_perm"] = idx.inline_tensor(name + ".col_perm", cols, (nv * hv,))
++            if not np.array_equal(inv, np.arange(m)):
++                refs["row_perm"] = idx.inline_tensor(name + ".row_perm", inv, (m,))
++            idx.weight(self._gguf_name(name), WEIGHT_DENSE, parts, **refs)
++
++        logger.info(f"LAMQ: {len(idx.weights)} packed weights, {len(idx.tensors)} tensors in {len(idx.files)} files")
++        return idx
++
++
+ def main() -> None:
+     parser = argparse.ArgumentParser(description="Write the index GGUF of a LookAtMyQuant pack")
+     parser.add_argument("pack", type=Path, help="pack directory")
+@@ -951,6 +1176,8 @@ def main() -> None:
+             model = LamqInkling2LoopModel(args.pack, ftype, outfile)
+         elif arch.startswith("Qwen4"):
+             model = LamqQwen4Model(args.pack, ftype, outfile, indexer_top_k=args.indexer_top_k)
++        elif arch.startswith("Qwen3_5") and (args.pack / "artifact.json").is_file():
++            model = LamqQwen35Model(args.pack, ftype, outfile)
+         else:
+             logger.error(f"LAMQ: unsupported architecture {arch!r}")
+             sys.exit(1)
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index 6ed2eb2..d5dbc3a 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -243,6 +243,20 @@ struct vk_op_lamq_rot_push_constants {
+     uint32_t d_offset;
+ };
+ 
++struct vk_op_lamq_rot_paley_push_constants {
++    uint32_t n;
++    uint32_t block;
++    uint32_t n_slots;
++    uint32_t has_ids;
++    uint32_t dir;
++    float    scale;
++    uint32_t x_offset;
++    uint32_t signs_offset;
++    uint32_t ids_offset;
++    uint32_t d_offset;
++    uint32_t paley;
++};
++
+ struct vk_op_dsv4_hc_comb_push_constants {
+     uint32_t n_tokens;
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 1027f26..82a0cca 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1025,6 +1025,9 @@ struct vk_device_struct {
+     vk_pipeline pipeline_lamq_dequant[3][2][2];     // the matrix as floats
+     vk_pipeline pipeline_lamq_rot[3];               // signs are f32, f16, i8
+     uint32_t    lamq_rot_n_max = 0;                 // values of a column the rotation shader holds
++    vk_pipeline pipeline_lamq_rot_paley[3];         // blocks with a Paley factor; signs are f32, f16, i8
++    uint32_t    lamq_rot_paley_s_max = 0;           // the largest Sylvester factor of that shader
++    uint32_t    lamq_rot_paley_q_max = 0;           // the largest prime of its Paley factor
+     vk_pipeline pipeline_cumsum_f32;
+     vk_pipeline pipeline_cumsum_small_f32;
+     vk_pipeline pipeline_cumsum_multipass1_f32;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 9822a6b..727a9bd 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -215,6 +215,16 @@ uint64_t ggml_vk_get_node_flops(const ggml_tensor * node) {
+         const uint64_t batch = node->ne[2] * node->ne[3];
+         return m * n * (k + (k - 1)) * batch;
+     }
++    if (node->op == GGML_OP_LAMQ_MUL_MAT && node->src[4] == nullptr) {
++        // a packed mat-vec decodes its weights again for every result column. Only a batch of a dense matrix
++        // counts (a head bucket with outputs at many positions): the mat-vecs of a single token are small, and
++        // the submissions of a decode step and of the experts stay as they are
++        const uint64_t m    = node->src[0]->ne[1];
++        const uint64_t n    = node->src[1]->ne[0];
++        const uint64_t cols = (uint64_t)(ggml_nelements(node) / node->ne[0]);
++        const uint64_t work = m * n * cols;
++        return work >= (1ull << 30) ? 2 * work : 0;
++    }
+     if (node->op == GGML_OP_CONV_2D || node->op == GGML_OP_CONV_TRANSPOSE_2D) {
+         const ggml_tensor * knl = node->src[0];
+         const uint64_t Cout  = node->ne[2];
+@@ -4359,6 +4369,18 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+             ggml_vk_create_pipeline(device, device->pipeline_lamq_rot[2], "lamq_rot_i8",  lamq_rot_i8_len,  lamq_rot_i8_data,  "main", 4, sizeof(vk_op_lamq_rot_push_constants), {1, 1, 1}, { wg_size, n_max }, 1);
+             device->lamq_rot_n_max = n_max;
+         }
++        // blocks with a Paley factor: one workgroup holds one residue of a block, block / paley values
++        const uint32_t shared_max = device->properties.limits.maxComputeSharedMemorySize / (uint32_t)sizeof(float);
++        const uint32_t q_max      = 256;
++        if (wg_size >= 32 && shared_max >= q_max + 256) {
++            const uint32_t wg_paley = std::min(128u, wg_size);
++            const uint32_t s_max    = std::min(4096u, shared_max - q_max);
++            ggml_vk_create_pipeline(device, device->pipeline_lamq_rot_paley[0], "lamq_rot_paley_f32", lamq_rot_paley_f32_len, lamq_rot_paley_f32_data, "main", 4, sizeof(vk_op_lamq_rot_paley_push_constants), {1, 1, 1}, { wg_paley, s_max, q_max }, 1);
++            ggml_vk_create_pipeline(device, device->pipeline_lamq_rot_paley[1], "lamq_rot_paley_f16", lamq_rot_paley_f16_len, lamq_rot_paley_f16_data, "main", 4, sizeof(vk_op_lamq_rot_paley_push_constants), {1, 1, 1}, { wg_paley, s_max, q_max }, 1);
++            ggml_vk_create_pipeline(device, device->pipeline_lamq_rot_paley[2], "lamq_rot_paley_i8",  lamq_rot_paley_i8_len,  lamq_rot_paley_i8_data,  "main", 4, sizeof(vk_op_lamq_rot_paley_push_constants), {1, 1, 1}, { wg_paley, s_max, q_max }, 1);
++            device->lamq_rot_paley_s_max = s_max;
++            device->lamq_rot_paley_q_max = q_max;
++        }
+     }
+ 
+     // Intel Windows driver in range [32.0.101.8509, 32.0.101.8860) will crash when using fwht kernels so we gate that here
+@@ -8768,12 +8790,9 @@ bool ggml_vk_lamq_rot_supported(const vk_device& device, const ggml_tensor * dst
+     const ggml_tensor * signs = dst->src[1];
+     const ggml_tensor * ids   = dst->src[2];
+ 
+-    const int idx = ggml_vk_lamq_rot_pipeline_idx(signs->type);
+-    if (idx < 0 || device->pipeline_lamq_rot[idx] == nullptr) {
+-        return false;
+-    }
+-    // Sylvester blocks only: the Paley orders stay on the CPU
+-    if (ggml_get_op_params_i32(dst, 1) != 1) {
++    const int     idx   = ggml_vk_lamq_rot_pipeline_idx(signs->type);
++    const int64_t paley = ggml_get_op_params_i32(dst, 1);
++    if (idx < 0 || (paley == 1 ? device->pipeline_lamq_rot[idx] : device->pipeline_lamq_rot_paley[idx]) == nullptr) {
+         return false;
+     }
+     if (x->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_is_contiguous(signs)) {
+@@ -8785,6 +8804,21 @@ bool ggml_vk_lamq_rot_supported(const vk_device& device, const ggml_tensor * dst
+ 
+     const int64_t n     = x->ne[0];
+     const int64_t block = signs->ne[0];
++    if (paley > 1) {
++        // a block with a Paley factor: one workgroup per block and residue, block / paley values in shared memory
++        const int64_t order = block / paley;
++        if (block % paley != 0 || (order & (order - 1)) != 0 || order > device->lamq_rot_paley_s_max || paley - 1 > device->lamq_rot_paley_q_max) {
++            return false;
++        }
++        if (signs->type == GGML_TYPE_I8 && (block % 4 != 0 || !ggml_vk_lamq_word_aligned(signs))) {
++            return false;
++        }
++        if (paley > device->properties.limits.maxComputeWorkGroupCount[0] || ggml_nelements(x) / block > device->properties.limits.maxComputeWorkGroupCount[1] ||
++                ggml_nelements(x) > UINT32_MAX) {
++            return false;
++        }
++        return true;
++    }
+     // a column fits the shared memory of a workgroup; the shader pairs values, and reads i8 signs as words
+     if (n > device->lamq_rot_n_max || n % 2 != 0 || (block & (block - 1)) != 0) {
+         return false;
+@@ -8804,7 +8838,8 @@ void ggml_vk_lamq_rot(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_te
+     const ggml_tensor * signs = dst->src[1];
+     const ggml_tensor * ids   = dst->src[2];
+ 
+-    vk_pipeline pipeline = ctx->device->pipeline_lamq_rot[ggml_vk_lamq_rot_pipeline_idx(signs->type)];
++    const uint32_t paley = (uint32_t)ggml_get_op_params_i32(dst, 1);
++    vk_pipeline pipeline = (paley == 1 ? ctx->device->pipeline_lamq_rot : ctx->device->pipeline_lamq_rot_paley)[ggml_vk_lamq_rot_pipeline_idx(signs->type)];
+     GGML_ASSERT(pipeline != nullptr);
+     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+ 
+@@ -8834,6 +8869,14 @@ void ggml_vk_lamq_rot(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_te
+         get_misalign_bytes(ctx, dst) / (uint32_t)sizeof(float),
+     };
+ 
++    if (paley > 1) {
++        const vk_op_lamq_rot_paley_push_constants pc_paley = {
++            pc.n, pc.block, pc.n_slots, pc.has_ids, pc.dir, pc.scale, pc.x_offset, pc.signs_offset, pc.ids_offset, pc.d_offset, paley,
++        };
++        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, signs_buf, ids_buf, dst_buf }, pc_paley, { paley, n_cols * (n / block), 1 });
++        return;
++    }
++
+     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, signs_buf, ids_buf, dst_buf }, pc, { n_cols, 1, 1 });
+ }
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/lamq_rot_paley.comp b/ggml/src/ggml-vulkan/vulkan-shaders/lamq_rot_paley.comp
+new file mode 100644
+index 0000000..a089686
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/lamq_rot_paley.comp
+@@ -0,0 +1,143 @@
++#version 450
++
++// Randomized Hadamard rotation of a LAMQ matrix (GGML_OP_LAMQ_ROT, see ggml.h) whose blocks are
++// H = S (x) P: S the Sylvester matrix of order block / paley, P the Paley matrix of order paley = q + 1.
++// Element i of a block is (a, b) = (i / paley, i % paley).
++//
++// One workgroup computes the values (a, b) of one block for one b and every a: each invocation first
++// applies row b of P (OUT: column b) to the group a of the input, the block / paley results go through
++// the butterfly stages of S in shared memory, with a barrier between the stages.
++//   IN  (dir = 0): d = H (signs * x) * scale
++//   OUT (dir = 1): d = signs * (H^T x) * scale
++
++#extension GL_EXT_shader_16bit_storage : require
++
++layout(constant_id = 0) const uint WG_SIZE = 128;
++layout(constant_id = 1) const uint S_MAX   = 4096; // order of the Sylvester factor
++layout(constant_id = 2) const uint Q_MAX   = 256;  // the prime of the Paley factor
++
++layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
++
++layout(push_constant) uniform parameter
++{
++    uint  n;            // values of a column, a multiple of block
++    uint  block;        // paley times a power of two
++    uint  n_slots;      // sign vectors
++    uint  has_ids;      // 0: every column uses slot 0
++    uint  dir;
++    float scale;        // 1 / sqrt(block)
++    uint  x_offset;
++    uint  signs_offset;
++    uint  ids_offset;
++    uint  d_offset;
++    uint  paley;
++};
++
++layout(binding = 0, std430) readonly buffer X { float data_x[]; };
++#ifdef SIGNS_I8
++layout(binding = 1, std430) readonly buffer S { uint data_s[]; }; // bytes, read as words
++#else
++layout(binding = 1, std430) readonly buffer S { SIGN_TYPE data_s[]; };
++#endif
++layout(binding = 2, std430) readonly buffer I { int data_ids[]; };
++layout(binding = 3, std430) writeonly buffer D { float data_d[]; };
++
++shared float sh[S_MAX];
++shared float chi[Q_MAX]; // the quadratic character mod q
++
++float sign_at(const uint i) {
++#ifdef SIGNS_I8
++    const uint b = data_s[signs_offset + (i >> 2)] >> ((i & 3u) * 8u);
++    return float(int(b << 24) >> 24);
++#else
++    return float(data_s[signs_offset + i]);
++#endif
++}
++
++// P[r, c], as the CPU op builds it
++float paley_at(const uint r, const uint c, const uint q) {
++    if (r == 0u) {
++        return 1.0;
++    }
++    if (c == 0u) {
++        return -1.0;
++    }
++    if (r == c) {
++        return 1.0;
++    }
++    return chi[(c + q - r) % q];
++}
++
++void main() {
++    const uint tid  = gl_LocalInvocationID.x;
++    const uint b    = gl_WorkGroupID.x;
++    const uint unit = gl_WorkGroupID.y;   // a block of a column
++
++    const uint n_blocks = n / block;
++    const uint col      = unit / n_blocks;
++    const uint blk      = unit % n_blocks;
++    const uint order    = block / paley;
++    const uint base     = col * n + blk * block;
++    const uint q        = paley - 1u;
++
++    const int id = has_ids != 0u ? data_ids[ids_offset + col] : 0;
++    if (id < 0 || uint(id) >= n_slots) {
++        // no signs for this column: zeros
++        for (uint a = tid; a < order; a += WG_SIZE) {
++            data_d[d_offset + base + a * paley + b] = 0.0;
++        }
++        return;
++    }
++    const uint s_base = uint(id) * block;
++
++    // Euler's criterion: v is a square mod q if v^((q - 1) / 2) = 1
++    for (uint v = tid; v < q; v += WG_SIZE) {
++        uint r = 1u;
++        uint f = v;
++        for (uint e = (q - 1u) / 2u; e > 0u; e >>= 1) {
++            if ((e & 1u) != 0u) {
++                r = (r * f) % q;
++            }
++            f = (f * f) % q;
++        }
++        chi[v] = v == 0u ? 0.0 : (r == 1u ? 1.0 : -1.0);
++    }
++    barrier();
++
++    for (uint a = tid; a < order; a += WG_SIZE) {
++        const uint at = base + a * paley;
++        float sum = 0.0;
++        if (dir == 0u) {
++            for (uint c = 0u; c < paley; c++) {
++                sum += paley_at(b, c, q) * sign_at(s_base + a * paley + c) * data_x[x_offset + at + c];
++            }
++        } else {
++            for (uint c = 0u; c < paley; c++) {
++                sum += paley_at(c, b, q) * data_x[x_offset + at + c];
++            }
++        }
++        sh[a] = sum;
++    }
++    barrier();
++
++    for (uint h = 1u; h < order; h <<= 1) {
++        // pair p is (i, i + h), where i is p with a zero bit inserted at the position of h
++        for (uint p = tid; p < order / 2u; p += WG_SIZE) {
++            const uint  lo = p & (h - 1u);
++            const uint  i  = ((p - lo) << 1) | lo;
++            const float u  = sh[i];
++            const float w  = sh[i + h];
++            sh[i]     = u + w;
++            sh[i + h] = u - w;
++        }
++        barrier();
++    }
++
++    for (uint a = tid; a < order; a += WG_SIZE) {
++        float v = sh[a] * scale;
++        if (dir != 0u) {
++            v *= sign_at(s_base + a * paley + b);
++        }
++        data_d[d_offset + base + a * paley + b] = v;
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index cdbc626..e3e909c 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1125,6 +1125,9 @@ void process_shaders() {
+     string_to_spv("lamq_rot_f32", "lamq_rot.comp", {{"SIGN_TYPE", "float"}});
+     string_to_spv("lamq_rot_f16", "lamq_rot.comp", {{"SIGN_TYPE", "float16_t"}});
+     string_to_spv("lamq_rot_i8",  "lamq_rot.comp", {{"SIGNS_I8", "1"}});
++    string_to_spv("lamq_rot_paley_f32", "lamq_rot_paley.comp", {{"SIGN_TYPE", "float"}});
++    string_to_spv("lamq_rot_paley_f16", "lamq_rot_paley.comp", {{"SIGN_TYPE", "float16_t"}});
++    string_to_spv("lamq_rot_paley_i8",  "lamq_rot_paley.comp", {{"SIGNS_I8", "1"}});
+     string_to_spv("count_equal_i32", "count_equal.comp", merge_maps(base_dict, {{"A_TYPE", "int"}, {"B_TYPE", "int"}, {"D_TYPE", "int"}}));
+     string_to_spv("dsv4_hc_comb_f32", "dsv4_hc_comb.comp", {});
+     string_to_spv("dsv4_hc_pre_f32",  "dsv4_hc_pre.comp",  {});
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 182c89b..a6d727c 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3002,6 +3002,12 @@ uint32_t llama_context::graph_max_nodes() const {
+         res += 16u*model.hparams.n_layer_all;
+     }
+ 
++    // a packed LAMQ weight is not one of the model's tensors, and each of its parts (row groups, buckets) brings
++    // its own leaves and nodes: codes, scales, table, signs, a rotation, the mat-vec or the decode and a concat
++    for (const auto & [handle, w] : model.lamq.weights) {
++        res += 16u + 10u*(uint32_t) w.parts.size();
++    }
++
+     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
+     for (const auto & [seq_id, sampler] : sampling.samplers) {
+         res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
+diff --git a/src/llama-lamq.cpp b/src/llama-lamq.cpp
+index 72e53e7..1408b22 100644
+--- a/src/llama-lamq.cpp
++++ b/src/llama-lamq.cpp
+@@ -62,6 +62,27 @@ static bool lamq_batch_dequant(const llama_lamq_part & p, int64_t n, int64_t n_c
+     return m <= 32768 && m * n * (int64_t) sizeof(float) <= 96ll * 1024 * 1024;
+ }
+ 
++// The packed rows of a part on a batch that stays packed (a large head bucket whose outputs are many positions):
++// the mat-vec kernel decodes the rows again for every column, in one dispatch. Past a few 10^9 decoded weights
++// that dispatch runs long enough for a GPU driver to give the device up as hung, so the columns go in pieces.
++static ggml_tensor * lamq_mul_mat_cols(ggml_context * ctx, const llama_lamq_part & p, ggml_tensor * x, int64_t n) {
++    const int64_t max_weights = 8ll * 1000 * 1000 * 1000;
++    const int64_t n_cols      = x->ne[1];
++    const int64_t per_col     = p.codes->ne[1] * n;
++    const int64_t step        = std::max<int64_t>(1, max_weights / std::max<int64_t>(per_col, 1));
++    if (n_cols <= step) {
++        return ggml_lamq_mul_mat(ctx, p.codes, x, p.scales, p.table, nullptr, p.fmt);
++    }
++    ggml_tensor * res = nullptr;
++    for (int64_t c0 = 0; c0 < n_cols; c0 += step) {
++        const int64_t c = std::min(step, n_cols - c0);
++        ggml_tensor * x_c = ggml_view_2d(ctx, x, n, c, x->nb[1], c0 * x->nb[1]);
++        ggml_tensor * y_c = ggml_lamq_mul_mat(ctx, p.codes, x_c, p.scales, p.table, nullptr, p.fmt);
++        res = res ? ggml_concat(ctx, res, y_c, 1) : y_c;
++    }
++    return res;
++}
++
+ ggml_tensor * llama_lamq_build_mm(
+         ggml_context * ctx,
+         const llama_lamq_weight & w,
+@@ -92,7 +113,7 @@ ggml_tensor * llama_lamq_build_mm(
+             // a batch on a device: the rows as floats once, then an ordinary mat-mat
+             y_p = ggml_mul_mat(ctx, ggml_lamq_dequant(ctx, p.codes, p.scales, p.table, p.fmt, n), x_p);
+         } else {
+-            y_p = ggml_lamq_mul_mat(ctx, p.codes, x_p, p.scales, p.table, nullptr, p.fmt);
++            y_p = lamq_mul_mat_cols(ctx, p, x_p, n);
+         }
+         res = res ? ggml_concat(ctx, res, y_p, 0) : y_p;
+     }

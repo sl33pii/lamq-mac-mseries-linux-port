@@ -1,7 +1,7 @@
 From ad7fe8dc7f96da63a12b15c9448c11bc494ab90d Mon Sep 17 00:00:00 2001
 From: sl33pii <45739759+sl33pii@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 00:32:49 -0300
-Subject: [PATCH 02/13] vulkan: add LAMQ packed mat-vec (GGML_OP_LAMQ_MUL_MAT)
+Subject: [PATCH 02/14] vulkan: add LAMQ packed mat-vec (GGML_OP_LAMQ_MUL_MAT)
 
 One shader, lamq_mul_mat_vec.comp, in three variants (rtr, ht, lm) for f16 or
 f32 tables and scales. A workgroup is one subgroup that computes 4 rows of one

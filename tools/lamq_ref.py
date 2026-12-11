@@ -172,7 +172,8 @@ def cmd_golden(out):
 # nvfp4r one. The six power-of-two widths and the four Paley widths are the gate's.
 ROT_POW2 = [(256, 256, np.float32), (512, 512, np.float16), (1024, 1024, np.int8), (2048, 2048, np.float32),
             (4096, 4096, np.float16), (8192, 8192, np.int8), (2048, 16, np.float32), (1024, 16, np.int8)]
-ROT_PALEY = [(384, np.float32), (1152, np.float16), (2304, np.int8), (3072, np.float32)]
+# the last two are the widths of Qwen3.5-4B (Sylvester 128 x Paley 20, Sylvester 128 x Paley 72; M12)
+ROT_PALEY = [(384, np.float32), (1152, np.float16), (2304, np.int8), (3072, np.float32), (2560, np.int8), (9216, np.int8)]
 ROT_SLOTS = 5
 ROT_IDS = [[3, 0, -1, 4, 1, 1], [2, 2, 4, -1, 0, 3]]  # [T = 2, 6 ids]
 
@@ -248,7 +249,7 @@ def cmd_golden_m3(out):
     # Paley widths: formats._rht_in / _rht_out with LAMQ's factors
     for n, dtype in ROT_PALEY:
         A, B = F._factors(n, torch.device("cpu"))
-        assert B.shape[0] in (12, 72) and A.shape[0] * B.shape[0] == n
+        assert B.shape[0] in (12, 20, 72) and A.shape[0] * B.shape[0] == n
         signs = random_signs(rng, n, dtype)
         id_signs = random_signs(rng, (ROT_SLOTS, n), dtype)
         rot_in = lambda x, s, A=A, B=B: F._rht_in(torch.from_numpy(x), torch.from_numpy(s.astype(np.float32)), A, B)
